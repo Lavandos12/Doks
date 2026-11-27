@@ -1,17 +1,17 @@
 # Multi-stage build for Doks Collaborative Workspace
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 
 WORKDIR /app
 
 # Copy dependency manifests
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json* ./
 COPY shared/package.json ./shared/
 COPY agent/package.json ./agent/
 COPY web/package.json ./web/
 COPY tests/package.json ./tests/
 
 # Install dependencies for build
-RUN npm ci
+RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund || npm install --no-audit --no-fund; else npm install --no-audit --no-fund; fi
 
 # Copy source tree
 COPY . .
@@ -20,7 +20,7 @@ COPY . .
 RUN npm run pack:release
 
 # Minimal production runtime (< 120MB)
-FROM node:20-alpine AS runner
+FROM node:22-alpine AS runner
 
 WORKDIR /app
 
