@@ -65,6 +65,34 @@ export function App() {
       window.removeEventListener('doks:open-bridge', handleOpenBridge);
     };
   }, []);
+
+  // Global Escape handler for top-level modals and drawers
+  useEffect(() => {
+    const handleGlobalEscape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (isSettingsOpen) {
+        e.preventDefault();
+        setIsSettingsOpen(false);
+      } else if (isHistoryOpen) {
+        e.preventDefault();
+        setIsHistoryOpen(false);
+      } else if (isAiExportOpen) {
+        e.preventDefault();
+        setIsAiExportOpen(false);
+      } else if (isNetworkOpen) {
+        e.preventDefault();
+        setIsNetworkOpen(false);
+      } else if (isBridgeOpen) {
+        e.preventDefault();
+        setIsBridgeOpen(false);
+      } else if (isNotesOpen && !document.querySelector('.modal-backdrop')) {
+        e.preventDefault();
+        setIsNotesOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleGlobalEscape);
+    return () => window.removeEventListener('keydown', handleGlobalEscape);
+  }, [isSettingsOpen, isHistoryOpen, isAiExportOpen, isNetworkOpen, isBridgeOpen, isNotesOpen]);
   const [gridType, setGridType] = useState<'dots' | 'lines' | 'none'>(() => {
     const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('doks_grid_type') : null;
     return (saved === 'dots' || saved === 'lines' || saved === 'none') ? (saved as any) : 'lines';
@@ -208,8 +236,8 @@ export function App() {
         </div>
       )}
 
-      {/* Miro 100vw × 100vh Unified Workspace */}
-      <main class="main-viewport" style={{ width: '100vw', height: '100vh', overflow: 'hidden' }}>
+      {/* Miro 100vw × 100dvh Unified Workspace */}
+      <main class="main-viewport">
         {isSplitMode ? (
           <div class="split-view-container app-split-container">
             <div class="split-pane primary">
@@ -313,7 +341,13 @@ export function App() {
 
       {/* History and Trash Modal Dialog */}
       {isHistoryOpen && (
-        <div class="modal-backdrop doks-modal-backdrop" onClick={() => setIsHistoryOpen(false)}>
+        <div
+          class="modal-backdrop doks-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${t('sidebar.history')} & ${t('topbar.trash')}`}
+          onClick={() => setIsHistoryOpen(false)}
+        >
           <div
             class="history-modal-dialog liquid-glass-surface"
             onClick={(e) => e.stopPropagation()}

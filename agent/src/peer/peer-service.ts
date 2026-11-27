@@ -337,7 +337,9 @@ export class PeerService extends EventEmitter {
 
     conn.on('attachment-chunk', ({ hash, chunkIndex, totalChunks, data, ext }: any) => {
       if (!this.attachmentManager) return;
-      const res = this.attachmentManager.receiveChunk(hash, chunkIndex, totalChunks, Buffer.from(data), ext);
+      const safeExt = typeof ext === 'string' && /^\.[a-z0-9]{1,12}$/i.test(ext) ? ext : '';
+      const originalName = safeExt ? `${String(hash).slice(0, 8)}${safeExt}` : 'attachment.bin';
+      const res = this.attachmentManager.receiveChunk(hash, chunkIndex, totalChunks, Buffer.from(data), originalName);
       if (!res && chunkIndex + 1 < totalChunks) {
         conn.send({ type: 'attachment-request', hash, chunkIndex: chunkIndex + 1 });
       } else if (res) {

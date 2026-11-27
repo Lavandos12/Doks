@@ -31,11 +31,21 @@ export class StateStore {
   }
 
   private encodeDocName(docName: string): string {
-    return docName.replace(/[^a-zA-Z0-9_-]/g, (c) => '+' + Buffer.from(c, 'utf8').toString('hex'));
+    return docName.replace(/[^a-zA-Z0-9_-]/g, (c) => {
+      const bytes = Buffer.from(c, 'utf8');
+      let out = '';
+      for (const b of bytes) {
+        out += '+' + b.toString(16).padStart(2, '0');
+      }
+      return out;
+    });
   }
 
   private decodeDocName(safeName: string): string {
-    return safeName.replace(/\+([0-9a-fA-F]{2})/g, (_, hex) => Buffer.from(hex, 'hex').toString('utf8'));
+    return safeName.replace(/(?:\+[0-9a-fA-F]{2})+/g, (seq) => {
+      const hex = seq.replace(/\+/g, '');
+      return Buffer.from(hex, 'hex').toString('utf8');
+    });
   }
 
   private getDocPath(docName: string): string {

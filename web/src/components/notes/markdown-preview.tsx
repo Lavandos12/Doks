@@ -1,4 +1,5 @@
 import { h, VNode } from 'preact';
+import { isSafeUrl } from '@doks/shared';
 import { openTab, notes, attachments } from '../../state/app-state.js';
 import { Icon, type IconName } from '../../ui/icons.js';
 
@@ -301,18 +302,7 @@ export function MarkdownPreview({ content, onToggleCheckbox, onNavigateWikilink 
   return <div class="markdown-preview-root">{renderedElements}</div>;
 }
 
-export const isSafeUrl = (url: string): boolean => {
-  if (!url) return false;
-  const trimmed = url.trim().toLowerCase();
-  // Strictly allow http, https, mailto, relative /api/ attachments, or anchors
-  return (
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('mailto:') ||
-    trimmed.startsWith('/') ||
-    trimmed.startsWith('#')
-  );
-};
+export { isSafeUrl };
 
 /**
  * Parses inline markdown: **bold**, *italic*, `code`, [[wikilinks|alias]], and [text](url)

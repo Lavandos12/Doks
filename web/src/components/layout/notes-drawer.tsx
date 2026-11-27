@@ -14,6 +14,7 @@ import {
 import { MarkdownPreview } from '../notes/markdown-preview.js';
 import { Icon } from '../../ui/icons.js';
 import { showToast } from '../../ui/toast.js';
+import { showConfirm } from '../../ui/dialogs.js';
 import { t } from '../../i18n/index.js';
 
 interface NotesDrawerProps {
@@ -27,8 +28,6 @@ export function NotesDrawer({
   onClose,
   onDropNoteToCanvas
 }: NotesDrawerProps): VNode | null {
-  if (!isOpen) return null;
-
   const activeNotes = notes.value.filter((n) => !n.deleted);
   const isViewer = Boolean(isViewerMode.value);
   const [selectedId, setSelectedId] = useState<string>(() => {
@@ -42,6 +41,7 @@ export function NotesDrawer({
 
   // If selectedId changed or list changed, sync current note data
   useEffect(() => {
+    if (!isOpen) return;
     if (!selectedId && activeNotes.length > 0) {
       setSelectedId(activeNotes[0].id);
       return;
@@ -58,9 +58,30 @@ export function NotesDrawer({
         } catch {
           setNoteText('');
         }
+      } else if (activeNotes.length > 0) {
+        setSelectedId(activeNotes[0].id);
+      } else {
+        setSelectedId('');
+        setNoteTitle('');
+        setNoteText('');
       }
     }
-  }, [selectedId, activeNotes.length, currentScope.value]);
+  }, [isOpen, selectedId, activeNotes.length, currentScope.value]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (document.querySelector('.modal-backdrop')) return;
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
 
   const handleCreateNew = () => {
     const newId = createNote(t('notes.new_note'));
@@ -69,9 +90,16 @@ export function NotesDrawer({
     showToast(t('notes.new_note'));
   };
 
-  const handleDeleteNote = () => {
+  const handleDeleteNote = async () => {
     if (!selectedId) return;
-    if (confirm(`${t('notes.delete_confirm')}`.replace('{title}', noteTitle || t('notes.untitled')))) {
+    const ok = await showConfirm({
+      title: t('sidebar.delete_note'),
+      message: `${t('notes.delete_confirm')}`.replace('{title}', noteTitle || t('notes.untitled')),
+      confirmText: t('context.delete'),
+      cancelText: t('common.cancel'),
+      danger: true
+    });
+    if (ok) {
       deleteNote(selectedId);
       showToast(t('notes.delete_success'));
       const remaining = activeNotes.filter((n) => n.id !== selectedId);
@@ -109,6 +137,8 @@ export function NotesDrawer({
     <div
       class="notes-slide-drawer miro-notes-drawer liquid-glass-surface"
       data-testid="notes-slide-drawer"
+      role="dialog"
+      aria-label={t('topbar.notes')}
       onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
     >
@@ -216,7 +246,7 @@ export function NotesDrawer({
         </div>
 
         {/* Note list */}
-        {filtered.length > 0 && (
+        {filtered.length > 0 ? (
           <div class="notes-drawer-list">
             {filtered.map((n) => (
               <div
@@ -233,7 +263,11 @@ export function NotesDrawer({
               </div>
             ))}
           </div>
-        )}
+        ) : searchQuery.trim().length > 0 ? (
+          <div style={{ padding: '10px 14px', fontSize: '12px', color: '#94a3b8', textAlign: 'center' }}>
+            {t('palette.empty')}
+          </div>
+        ) : null}
 
         {/* Editor Area */}
         {selectedId ? (

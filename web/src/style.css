@@ -3651,28 +3651,35 @@ input:focus, select:focus, textarea:focus {
 .inspector-palette {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 8px !important;
+  padding: 0 3px;
 }
 
 .palette-swatch {
   width: 16px;
   height: 16px;
+  min-width: 16px;
+  min-height: 16px;
+  flex-shrink: 0;
+  padding: 0;
   border-radius: 50%;
-  border: 1px solid rgba(0, 0, 0, 0.3);
+  border: 1.5px solid rgba(255, 255, 255, 0.25);
   cursor: pointer;
-  transition: transform 0.1s ease;
+  transition: transform 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease;
 }
 
 .palette-swatch:hover, .palette-swatch.active {
-  transform: scale(1.25);
+  transform: scale(1.12);
   border-color: #ffffff;
+  box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.65);
 }
 
 .inspector-divider {
   width: 1px;
   height: 18px;
   background: rgba(255, 255, 255, 0.12);
-  margin: 0 4px;
+  margin: 0 3px;
+  flex-shrink: 0;
 }
 
 .inspector-btn {
@@ -3683,9 +3690,11 @@ input:focus, select:focus, textarea:focus {
   border: none;
   color: var(--text-secondary);
   padding: 4px 6px;
-  border-radius: 4px;
+  border-radius: 6px;
   cursor: pointer;
   font-size: 0.78rem;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: all 0.15s ease;
 }
 
@@ -4299,16 +4308,33 @@ input:focus, select:focus, textarea:focus {
 
 .ai-export-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   padding: 14px 24px;
   border-top: 1px solid var(--border-color);
   background: var(--bg-card);
 }
 
+.ai-export-footer .modal-buttons {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.ai-export-footer .modal-buttons button,
+.modal-footer button,
+.modal-buttons button {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .ai-export-hint {
   font-size: 0.76rem;
   color: var(--text-muted);
+  flex: 1 1 200px;
 }
 
 /* 3. Ghost Drop Preview & Card Entrance Animation */
@@ -7492,16 +7518,23 @@ button.settings-color-btn.selected {
   transform: scale(1.12);
 }
 
-/* Fix Floating Inspector Overflow on Shapes */
+/* Keep Floating Inspector Clean Single-Row & Uncluttered */
 .floating-inspector-bar {
-  flex-wrap: wrap !important;
-  max-width: min(640px, 92vw) !important;
-  justify-content: center !important;
+  flex-wrap: nowrap !important;
+  width: max-content !important;
+  max-width: calc(100vw - 32px) !important;
+  justify-content: flex-start !important;
+  overflow-x: auto !important;
+  scrollbar-width: none !important;
   padding: 6px 10px !important;
   border-radius: 12px !important;
-  background: rgba(16, 18, 26, 0.95) !important;
+  background: rgba(16, 18, 26, 0.96) !important;
   border: 1px solid rgba(255, 255, 255, 0.14) !important;
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65) !important;
+}
+
+.floating-inspector-bar::-webkit-scrollbar {
+  display: none;
 }
 
 /* Fix Checkboxes in Modals (AI Export & Bridge Modal) */
@@ -7808,7 +7841,17 @@ button.settings-color-btn.selected {
 
 /* 5. Fix Top Bars & Floating Inspector Collisions */
 .miro-board-bar {
-  max-width: calc(100vw - 620px) !important;
+  max-width: calc(100vw - 360px) !important;
+  white-space: nowrap !important;
+}
+
+.miro-board-bar button,
+.miro-actions-bar button,
+.miro-scope-action-btn,
+.miro-board-switcher-btn,
+.miro-action-pill {
+  white-space: nowrap !important;
+  flex-shrink: 0 !important;
 }
 
 .miro-board-title {
@@ -7819,9 +7862,51 @@ button.settings-color-btn.selected {
 }
 
 .floating-inspector-bar {
-  row-gap: 8px !important;
   column-gap: 6px !important;
-  max-width: min(740px, 94vw) !important;
+  max-width: calc(100vw - 32px) !important;
+}
+
+/* Accessible keyboard focus & tabular numeric badges */
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid #8b5cf6;
+  outline-offset: 2px;
+}
+
+.zoom-value-btn,
+.trash-count-pill {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Intermediate Desktop Breakpoint: compact action labels so top bars NEVER collide at 1024px */
+@media (max-width: 1280px) {
+  .miro-actions-bar .top-bar-btn-label {
+    display: none !important;
+  }
+
+  .miro-actions-bar .miro-action-pill {
+    padding: 6px 8px !important;
+  }
+
+  .miro-board-bar {
+    max-width: calc(100vw - 320px) !important;
+  }
+}
+
+@media (max-width: 960px) {
+  .miro-actions-bar .top-bar-profile-name {
+    display: none !important;
+  }
+
+  .miro-board-bar .board-bar-btn-label {
+    display: none !important;
+  }
+
+  .miro-board-bar {
+    max-width: calc(100vw - 260px) !important;
+  }
 }
 
 /* 6. Fix History / Trash Screen Header & Card Wrapping */
@@ -7961,6 +8046,19 @@ html, body, #app, .app-layout {
   overscroll-behavior: none;
 }
 
+.main-viewport {
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  position: relative;
+}
+
+/* Mobile-only landscape orientation toggle: strictly hidden on desktop */
+.mobile-only-orientation-btn {
+  display: none !important;
+}
+
 .board-container {
   touch-action: none !important;
   overscroll-behavior: none !important;
@@ -7981,81 +8079,555 @@ html, body, #app, .app-layout {
   pointer-events: auto !important;
 }
 
+/* Touch-device ergonomic hit targets without altering desktop pointer precision */
+@media (pointer: coarse) {
+  .magnetic-port {
+    width: 18px;
+    height: 18px;
+  }
+}
+
+/* =========================================================================
+   Mobile Portrait Experience (max-width: 768px)
+   Thumb-zone bottom creation dock, unclipped flyouts, full-width sheets
+   ========================================================================= */
 @media (max-width: 768px) {
-  /* Hide desktop-only floating action bar on mobile */
-  .is-viewer-mode .miro-actions-bar,
-  .miro-actions-bar {
+  /* Hide top-right action bar ONLY in mobile viewer mode */
+  .is-viewer-mode .miro-actions-bar {
     display: none !important;
   }
 
-  /* Compact single-row top bar for mobile */
+  .mobile-only-orientation-btn {
+    display: inline-flex !important;
+  }
+
+  /* Compact single-row top bar with safe-area support */
   .miro-board-bar {
-    top: 36px !important;
-    left: 8px !important;
-    right: 8px !important;
-    max-width: calc(100% - 16px) !important;
+    top: max(8px, env(safe-area-inset-top)) !important;
+    left: max(8px, env(safe-area-inset-left)) !important;
+    right: max(8px, env(safe-area-inset-right)) !important;
+    max-width: calc(100vw - 16px) !important;
     padding: 5px 10px !important;
-    gap: 8px !important;
-    border-radius: 10px !important;
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4) !important;
+    gap: 6px !important;
+    border-radius: 12px !important;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.48) !important;
     display: flex !important;
     justify-content: space-between !important;
+    align-items: center !important;
+  }
+
+  .is-viewer-mode .miro-board-bar {
+    top: calc(36px + env(safe-area-inset-top)) !important;
+  }
+
+  /* Compact accessible second-row icon bar on mobile editor mode */
+  .miro-actions-bar {
+    top: calc(56px + env(safe-area-inset-top)) !important;
+    right: max(8px, env(safe-area-inset-right)) !important;
+    left: auto !important;
+    padding: 4px 6px !important;
+    gap: 4px !important;
+    border-radius: 11px !important;
+    max-width: calc(100vw - 16px) !important;
+  }
+
+  .miro-actions-bar .top-bar-btn-label,
+  .miro-actions-bar .top-bar-profile-name {
+    display: none !important;
+  }
+
+  .miro-actions-bar .miro-action-pill {
+    padding: 0 !important;
+    min-width: 34px !important;
+    height: 34px !important;
+    justify-content: center !important;
+    border-radius: 8px !important;
   }
 
   .miro-brand-logo svg {
-    width: 20px !important;
-    height: 20px !important;
+    width: 22px !important;
+    height: 22px !important;
   }
 
   .miro-board-selector-btn {
-    padding: 3px 6px !important;
-    font-size: 12px !important;
-    max-width: 160px !important;
+    padding: 4px 8px !important;
+    font-size: 12.5px !important;
+    max-width: 170px !important;
+    min-height: 34px !important;
   }
 
   .miro-board-title {
-    max-width: 120px !important;
+    max-width: 118px !important;
     overflow: hidden !important;
     text-overflow: ellipsis !important;
     white-space: nowrap !important;
-    font-size: 12px !important;
+    font-size: 12.5px !important;
   }
 
-  /* Hide secondary desktop buttons inside top bar */
+  /* Hide secondary desktop scope action buttons inside top bar on mobile */
   .miro-scope-action-btn,
   .miro-scope-pill {
     display: none !important;
   }
 
-  /* Minimalist live dot indicator */
+  .miro-export-toggle-btn {
+    min-width: 34px !important;
+    height: 34px !important;
+    padding: 0 8px !important;
+    justify-content: center !important;
+  }
+
+  .miro-export-toggle-btn .board-bar-btn-label {
+    display: none !important;
+  }
+
   .miro-scope-status-pill {
-    padding: 3px 6px !important;
+    padding: 4px 7px !important;
     font-size: 11px !important;
   }
 
-  /* Touch-friendly bottom zoom HUD */
-  .canvas-bottom-right-hud {
-    right: 10px !important;
-    bottom: 12px !important;
+  /* Mobile Boards & Export Popovers: never clip off-screen */
+  .miro-boards-popover,
+  .miro-export-popover {
+    width: min(340px, calc(100vw - 16px)) !important;
+    max-height: 62dvh !important;
+    overflow-y: auto !important;
+  }
+
+  /* Thumb-Zone Horizontal Bottom Creation Dock */
+  .miro-creation-dock-container {
+    top: auto !important;
+    left: max(8px, env(safe-area-inset-left)) !important;
+    right: max(8px, env(safe-area-inset-right)) !important;
+    bottom: max(10px, env(safe-area-inset-bottom)) !important;
+    transform: none !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: center !important;
+    max-height: none !important;
+    z-index: 220 !important;
+  }
+
+  .miro-creation-dock {
+    width: 100% !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    padding: 5px 6px !important;
     gap: 4px !important;
+    border-radius: 15px !important;
+    max-height: none !important;
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
+    -webkit-overflow-scrolling: touch !important;
+    scrollbar-width: none !important;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.72) !important;
+  }
+
+  .miro-creation-dock::-webkit-scrollbar {
+    display: none;
+  }
+
+  .miro-dock-btn {
+    width: 40px !important;
+    height: 40px !important;
+    min-width: 40px !important;
+    min-height: 40px !important;
+    flex-shrink: 0 !important;
+    border-radius: 10px !important;
+  }
+
+  .miro-dock-divider {
+    width: 1px !important;
+    height: 22px !important;
+    margin: 0 2px !important;
+    flex-shrink: 0 !important;
+  }
+
+  /* Undo / Redo pill docked cleanly bottom-left right above the bottom creation dock */
+  .miro-undo-redo-pill {
+    position: fixed !important;
+    left: max(8px, env(safe-area-inset-left)) !important;
+    bottom: calc(68px + env(safe-area-inset-bottom)) !important;
+    z-index: 215 !important;
+    padding: 4px 6px !important;
+    border-radius: 10px !important;
+  }
+
+  .miro-undo-btn {
+    width: 34px !important;
+    height: 34px !important;
+  }
+
+  /* Unclipped Fixed Tool Flyouts cleanly above Undo/Redo + Zoom HUD row */
+  .miro-flyout-menu,
+  .miro-flyout-panel {
+    position: fixed !important;
+    left: 50% !important;
+    right: auto !important;
+    top: auto !important;
+    bottom: calc(118px + env(safe-area-inset-bottom)) !important;
+    transform: translateX(-50%) !important;
+    width: auto !important;
+    min-width: 220px !important;
+    max-width: calc(100vw - 20px) !important;
+    max-height: 46dvh !important;
+    overflow-y: auto !important;
+    z-index: 650 !important;
+    border-radius: 14px !important;
+  }
+
+  /* Docked Thumb-Friendly Floating Context Inspector Bar cleanly above Undo/Redo & Zoom HUD */
+  .floating-inspector-bar {
+    position: fixed !important;
+    left: 50% !important;
+    top: auto !important;
+    bottom: calc(118px + env(safe-area-inset-bottom)) !important;
+    transform: translateX(-50%) !important;
+    max-width: calc(100vw - 16px) !important;
+    padding: 7px 10px !important;
+    border-radius: 14px !important;
+    z-index: 450 !important;
+  }
+
+  /* Drawing Subbar on mobile */
+  .floating-draw-subbar {
+    top: calc(102px + env(safe-area-inset-top)) !important;
+    max-width: calc(100vw - 16px) !important;
+    overflow-x: auto !important;
+    scrollbar-width: none !important;
+    padding: 6px 10px !important;
+  }
+
+  .floating-draw-subbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Touch-friendly bottom-right Zoom HUD cleanly aligned with Undo/Redo above bottom dock */
+  .canvas-bottom-right-hud {
+    right: max(8px, env(safe-area-inset-right)) !important;
+    bottom: calc(68px + env(safe-area-inset-bottom)) !important;
+    gap: 4px !important;
+    z-index: 215 !important;
+  }
+
+  .is-viewer-mode .canvas-bottom-right-hud {
+    bottom: max(12px, env(safe-area-inset-bottom)) !important;
   }
 
   .zoom-hud-pill {
-    padding: 3px 4px !important;
+    padding: 4px 5px !important;
     gap: 2px !important;
-    border-radius: 8px !important;
+    border-radius: 10px !important;
   }
 
   .hud-btn {
-    min-width: 32px !important;
-    height: 32px !important;
-    padding: 0 6px !important;
-    font-size: 11px !important;
+    min-width: 34px !important;
+    height: 34px !important;
+    padding: 0 7px !important;
+    font-size: 11.5px !important;
   }
 
   /* Hide minimap button on phone screens */
   .canvas-bottom-right-hud .hud-btn:last-child {
     display: none !important;
+  }
+
+  /* Mobile-native Full-Width Notes Sheet cleanly covering secondary top pills */
+  .notes-slide-drawer,
+  .miro-notes-drawer {
+    top: calc(54px + env(safe-area-inset-top)) !important;
+    left: max(8px, env(safe-area-inset-left)) !important;
+    right: max(8px, env(safe-area-inset-right)) !important;
+    bottom: max(8px, env(safe-area-inset-bottom)) !important;
+    width: auto !important;
+    max-width: none !important;
+    border-radius: 16px !important;
+    z-index: 320 !important;
+  }
+
+  /* Mobile-friendly Modals & Command Palette */
+  .settings-modal-card,
+  .ai-export-modal,
+  .auto-diagram-modal,
+  .modal-card,
+  .history-modal-dialog,
+  .palette-modal {
+    width: calc(100vw - 16px) !important;
+    max-width: calc(100vw - 16px) !important;
+    max-height: calc(100dvh - 24px) !important;
+    overflow-y: auto !important;
+    border-radius: 16px !important;
+  }
+
+  .ai-export-grid {
+    grid-template-columns: 1fr !important;
+  }
+
+  .ai-export-footer {
+    padding: 12px 16px !important;
+  }
+
+  /* Prevent iOS Safari auto-zoom on form input focus */
+  .notes-slide-drawer input,
+  .notes-slide-drawer textarea,
+  .settings-modal-card input,
+  .palette-input,
+  .auto-diagram-modal textarea,
+  .ai-export-modal select {
+    font-size: 16px !important;
+  }
+}
+
+/* =========================================================================
+   Dedicated Phone Landscape Mode (max-height: 540px and orientation: landscape)
+   Single slim top row, horizontal bottom creation dock + inline Undo/Redo + Zoom,
+   unclipped flyouts, 2-column QR modal, safe-area insets.
+   Strictly NEVER affects desktop (>= 600px height)!
+   ========================================================================= */
+@media (max-height: 540px) and (orientation: landscape) {
+  .is-viewer-mode .miro-actions-bar {
+    display: none !important;
+  }
+
+  .mobile-only-orientation-btn {
+    display: inline-flex !important;
+  }
+
+  /* Slim single top row: left board bar + right compact actions bar with generous middle gap */
+  .miro-board-bar {
+    top: max(6px, env(safe-area-inset-top)) !important;
+    left: max(8px, env(safe-area-inset-left)) !important;
+    right: auto !important;
+    max-width: calc(52vw - 14px) !important;
+    padding: 4px 8px !important;
+    gap: 5px !important;
+    border-radius: 10px !important;
+  }
+
+  .is-viewer-mode .miro-board-bar {
+    top: calc(34px + env(safe-area-inset-top)) !important;
+  }
+
+  .miro-brand-logo svg {
+    width: 19px !important;
+    height: 19px !important;
+  }
+
+  .miro-board-selector-btn {
+    padding: 3px 6px !important;
+    font-size: 12px !important;
+    max-width: 170px !important;
+  }
+
+  .miro-board-title {
+    max-width: 125px !important;
+    font-size: 12px !important;
+  }
+
+  .miro-scope-action-btn,
+  .miro-scope-pill,
+  .miro-export-toggle-btn .board-bar-btn-label {
+    display: none !important;
+  }
+
+  .miro-scope-status-pill {
+    padding: 3px 6px !important;
+    font-size: 10.5px !important;
+  }
+
+  .miro-actions-bar {
+    display: flex !important;
+    top: max(6px, env(safe-area-inset-top)) !important;
+    right: max(8px, env(safe-area-inset-right)) !important;
+    left: auto !important;
+    padding: 4px 6px !important;
+    gap: 4px !important;
+    border-radius: 10px !important;
+    max-width: calc(46vw - 12px) !important;
+  }
+
+  .miro-actions-bar .top-bar-btn-label,
+  .miro-actions-bar .top-bar-profile-name {
+    display: none !important;
+  }
+
+  .miro-actions-bar .miro-action-pill {
+    padding: 0 !important;
+    min-width: 30px !important;
+    height: 30px !important;
+    justify-content: center !important;
+    border-radius: 7px !important;
+  }
+
+  /* Slim horizontal bottom toolbar leaving >78% vertical canvas open */
+  .miro-creation-dock-container {
+    top: auto !important;
+    bottom: max(6px, env(safe-area-inset-bottom)) !important;
+    left: max(8px, env(safe-area-inset-left)) !important;
+    right: auto !important;
+    transform: none !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    gap: 6px !important;
+    max-height: none !important;
+    max-width: calc(100vw - 196px - env(safe-area-inset-left) - env(safe-area-inset-right)) !important;
+    z-index: 220 !important;
+  }
+
+  .miro-creation-dock {
+    width: auto !important;
+    max-width: 100% !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    padding: 3px 5px !important;
+    gap: 2px !important;
+    border-radius: 11px !important;
+    max-height: none !important;
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
+    -webkit-overflow-scrolling: touch !important;
+    scrollbar-width: none !important;
+  }
+
+  .miro-creation-dock::-webkit-scrollbar {
+    display: none;
+  }
+
+  .miro-dock-btn {
+    width: 34px !important;
+    height: 34px !important;
+    min-width: 34px !important;
+    min-height: 34px !important;
+    flex-shrink: 0 !important;
+    border-radius: 8px !important;
+  }
+
+  .miro-dock-divider {
+    width: 1px !important;
+    height: 20px !important;
+    margin: 0 2px !important;
+    flex-shrink: 0 !important;
+  }
+
+  /* Undo/Redo inline beside horizontal creation dock */
+  .miro-undo-redo-pill {
+    position: static !important;
+    left: auto !important;
+    bottom: auto !important;
+    padding: 3px 5px !important;
+    gap: 2px !important;
+    border-radius: 11px !important;
+    flex-shrink: 0 !important;
+  }
+
+  .miro-undo-btn {
+    width: 32px !important;
+    height: 34px !important;
+  }
+
+  /* Bottom-right Zoom HUD aligned on same single bottom baseline */
+  .canvas-bottom-right-hud {
+    right: max(8px, env(safe-area-inset-right)) !important;
+    bottom: max(6px, env(safe-area-inset-bottom)) !important;
+    gap: 4px !important;
+    z-index: 220 !important;
+  }
+
+  .zoom-hud-pill {
+    padding: 3px 4px !important;
+    gap: 2px !important;
+    border-radius: 11px !important;
+  }
+
+  .hud-btn {
+    min-width: 30px !important;
+    height: 34px !important;
+    padding: 0 6px !important;
+    font-size: 11px !important;
+  }
+
+  .canvas-bottom-right-hud .hud-btn:last-child {
+    display: none !important;
+  }
+
+  /* Unclipped Fixed Flyouts & Context Inspector cleanly above landscape bottom dock */
+  .miro-flyout-menu,
+  .miro-flyout-panel,
+  .floating-inspector-bar {
+    position: fixed !important;
+    left: 50% !important;
+    right: auto !important;
+    top: auto !important;
+    bottom: calc(56px + env(safe-area-inset-bottom)) !important;
+    transform: translateX(-50%) !important;
+    max-width: calc(100vw - 24px) !important;
+    max-height: calc(100dvh - 114px) !important;
+    z-index: 650 !important;
+  }
+
+  .miro-flyout-menu,
+  .miro-flyout-panel {
+    overflow-y: auto !important;
+  }
+
+  .floating-draw-subbar {
+    top: calc(48px + env(safe-area-inset-top)) !important;
+    max-width: calc(100vw - 24px) !important;
+    overflow-x: auto !important;
+    padding: 4px 10px !important;
+  }
+
+  /* Landscape side-by-side Notes Drawer */
+  .notes-slide-drawer,
+  .miro-notes-drawer {
+    top: calc(46px + env(safe-area-inset-top)) !important;
+    right: max(8px, env(safe-area-inset-right)) !important;
+    left: auto !important;
+    bottom: max(8px, env(safe-area-inset-bottom)) !important;
+    width: min(420px, 54vw) !important;
+    max-width: calc(100vw - 16px) !important;
+    border-radius: 14px !important;
+  }
+
+  /* Compact Landscape Modals + 2-column Phone QR so QR never clips at 375px height */
+  .settings-modal-card,
+  .ai-export-modal,
+  .auto-diagram-modal,
+  .modal-card,
+  .history-modal-dialog,
+  .palette-modal {
+    max-height: calc(100dvh - 16px) !important;
+    overflow-y: auto !important;
+    width: min(620px, calc(100vw - 24px)) !important;
+    max-width: calc(100vw - 24px) !important;
+  }
+
+  .miro-boards-popover,
+  .miro-export-popover {
+    max-height: calc(100dvh - 64px) !important;
+    overflow-y: auto !important;
+  }
+
+  .share-phone-qr-layout {
+    flex-direction: row !important;
+    align-items: center !important;
+    text-align: left !important;
+    gap: 18px !important;
+    padding: 4px 0 !important;
+  }
+
+  .share-phone-qr-box {
+    padding: 10px !important;
+  }
+
+  .share-phone-qr-svg {
+    width: 132px !important;
+    height: 132px !important;
+  }
+
+  .share-phone-qr-info {
+    align-items: flex-start !important;
+    text-align: left !important;
   }
 }
 

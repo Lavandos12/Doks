@@ -14,14 +14,12 @@ describe('v83: Deep Widget Audit, Flex Containment Armor & Anti-Stale HTTP Cache
   const styleSrc = fs.readFileSync(stylePath, 'utf8').replace(/\r\n/g, '\n');
 
   it('1. Fastify HTTP server sets anti-caching headers for index.html and SPA routes', () => {
-    // static handler
-    expect(serverSrc).toContain("res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate')");
-    expect(serverSrc).toContain("res.setHeader('Pragma', 'no-cache')");
-    expect(serverSrc).toContain("res.setHeader('Expires', '0')");
-    // SPA share routes
+    // static handler (@fastify/static v11 uses FastifyReply.header)
     expect(serverSrc).toContain("reply.header('Cache-Control', 'no-cache, no-store, must-revalidate')");
+    expect(serverSrc).toContain("reply.header('Pragma', 'no-cache')");
+    expect(serverSrc).toContain("reply.header('Expires', '0')");
     // Vite content-hashed assets
-    expect(serverSrc).toContain("res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')");
+    expect(serverSrc).toContain("reply.header('Cache-Control', 'public, max-age=31536000, immutable')");
   });
 
   it('2. web/index.html contains anti-caching meta tags and English language root', () => {

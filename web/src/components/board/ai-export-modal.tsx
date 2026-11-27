@@ -52,6 +52,18 @@ export function AiExportModal({ boardId, selectedNodeIds = [], onClose }: AiExpo
     fetchExport();
   }, [scope, includeNotes, anonymize, compact]);
 
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
+
   const handleCopy = () => {
     if (!result?.markdown) return;
     navigator.clipboard.writeText(result.markdown);

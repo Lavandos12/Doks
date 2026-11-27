@@ -118,8 +118,9 @@ export function decodeMessage(raw: string): PeerMessage {
 }
 
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
-  if (typeof Buffer !== 'undefined') {
-    return Buffer.from(bytes).toString('base64');
+  const NodeBuffer = (globalThis as { Buffer?: { from(input: Uint8Array): { toString(enc: string): string } } }).Buffer;
+  if (typeof NodeBuffer !== 'undefined') {
+    return NodeBuffer.from(bytes).toString('base64');
   }
   let binary = '';
   const len = bytes.byteLength;
@@ -130,8 +131,9 @@ export function uint8ArrayToBase64(bytes: Uint8Array): string {
 }
 
 export function base64ToUint8Array(base64: string): Uint8Array {
-  if (typeof Buffer !== 'undefined') {
-    return new Uint8Array(Buffer.from(base64, 'base64'));
+  const NodeBuffer = (globalThis as { Buffer?: { from(input: string, enc: string): Uint8Array } }).Buffer;
+  if (typeof NodeBuffer !== 'undefined') {
+    return new Uint8Array(NodeBuffer.from(base64, 'base64'));
   }
   const binaryString = atob(base64);
   const len = binaryString.length;

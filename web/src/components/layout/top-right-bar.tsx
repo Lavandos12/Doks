@@ -1,5 +1,5 @@
 import { h, VNode } from 'preact';
-import { useState, useEffect } from 'preact/hooks';
+import { useState, useEffect, useRef } from 'preact/hooks';
 import {
   agentStatus,
   isViewerMode,
@@ -8,7 +8,9 @@ import {
   getMyAccount,
   updateMyAccount
 } from '../../state/app-state.js';
+import { api } from '../../api/client.js';
 import { Icon } from '../../ui/icons.js';
+import { showToast } from '../../ui/toast.js';
 import { t } from '../../i18n/index.js';
 
 interface TopRightBarProps {
@@ -39,6 +41,54 @@ export function TopRightBar({
   const [showQuickProfile, setShowQuickProfile] = useState(false);
   const [profileName, setProfileName] = useState(() => getMyAccount().displayName);
   const [profileColor, setProfileColor] = useState(() => getMyAccount().avatarColor);
+  const [isLandscape, setIsLandscape] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth > window.innerHeight : false
+  );
+  const profilePopoverRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const updateOrientation = () => {
+      setIsLandscape(window.innerWidth > window.innerHeight);
+    };
+    window.addEventListener('resize', updateOrientation);
+    window.addEventListener('orientationchange', updateOrientation);
+    return () => {
+      window.removeEventListener('resize', updateOrientation);
+      window.removeEventListener('orientationchange', updateOrientation);
+    };
+  }, []);
+
+  const handleToggleMobileLandscape = async () => {
+    try {
+      const orientationApi = (screen as any)?.orientation;
+      if (!isLandscape) {
+        if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+          await document.documentElement.requestFullscreen().catch(() => {});
+        }
+        if (orientationApi && typeof orientationApi.lock === 'function') {
+          await orientationApi.lock('landscape');
+          return;
+        }
+        showToast('Rotate your phone sideways for landscape mode', 'info');
+      } else {
+        if (orientationApi && typeof orientationApi.unlock === 'function') {
+          orientationApi.unlock();
+        }
+        if (document.fullscreenElement && document.exitFullscreen) {
+          await document.exitFullscreen().catch(() => {});
+        } else {
+          showToast('Rotate your phone upright for portrait mode', 'info');
+        }
+      }
+    } catch {
+      showToast(
+        isLandscape
+          ? 'Rotate your phone upright for portrait mode'
+          : 'Rotate your phone sideways for landscape mode',
+        'info'
+      );
+    }
+  };
 
   useEffect(() => {
     const handleProfileUpdated = () => {
@@ -50,6 +100,28 @@ export function TopRightBar({
     return () => window.removeEventListener('doks_profile_updated', handleProfileUpdated);
   }, []);
 
+  useEffect(() => {
+    if (!showQuickProfile) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (profilePopoverRef.current && !profilePopoverRef.current.contains(e.target as Node)) {
+        setShowQuickProfile(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowQuickProfile(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showQuickProfile]);
+
   const handleSaveQuickProfile = (newName: string, newColor: string) => {
     const updated = updateMyAccount(newName, newColor);
     setProfileName(updated.displayName);
@@ -57,7 +129,7 @@ export function TopRightBar({
     setShowQuickProfile(false);
 
     // Sync to server and mesh peers
-    fetch('/api/profile', {
+    api.fetch('/api/profile', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ memberName: updated.displayName, memberColor: updated.avatarColor })
@@ -89,7 +161,7 @@ export function TopRightBar({
         }}
       >
         <Icon name="file-text" size={14} />
-        <span>{t('topBar.notes')}</span>
+        <span class="top-bar-btn-label">{t('topBar.notes')}</span>
       </button>
 
       {!isViewer && (
@@ -102,7 +174,7 @@ export function TopRightBar({
             title={t('topBar.aiContext')}
           >
             <Icon name="sparkles" size={14} />
-            <span>{t('topBar.aiContext')}</span>
+            <span class="top-bar-btn-label">{t('topBar.aiContext')}</span>
           </button>
 
           {/* 3. [ Phone Bridge ] */}
@@ -114,7 +186,7 @@ export function TopRightBar({
               title={t('share.phoneBridge')}
             >
               <Icon name="smartphone" size={14} />
-              <span>{t('share.phoneBridge')}</span>
+              <span class="top-bar-btn-label">{t('share.phoneBridge')}</span>
             </button>
           )}
 
@@ -128,7 +200,7 @@ export function TopRightBar({
               style={{ position: 'relative' }}
             >
               <Icon name="trash" size={14} />
-              <span>{t('topBar.trash')}</span>
+              <span class="top-bar-btn-label">{t('topBar.trash')}</span>
               {deletedCount > 0 && (
                 <span
                   class="trash-count-pill"
@@ -150,7 +222,7 @@ export function TopRightBar({
           )}
 
           {/* 5. [ Quick Collaborator Profile Pill ] */}
-          <div style={{ position: 'relative' }}>
+          <div ref={profilePopoverRef} style={{ position: 'relative' }}>
             <button
               class="miro-action-pill"
               onClick={() => setShowQuickProfile(!showQuickProfile)}
@@ -158,7 +230,7 @@ export function TopRightBar({
               style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '5px 10px' }}
             >
               <span style={{ width: '10px', height: '10px', minWidth: '10px', minHeight: '10px', flexShrink: 0, borderRadius: '50%', backgroundColor: profileColor, display: 'inline-block' }} />
-              <span style={{ maxWidth: '85px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: '12px' }}>
+              <span class="top-bar-profile-name" style={{ maxWidth: '85px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: '12px' }}>
                 {profileName}
               </span>
             </button>
@@ -166,6 +238,8 @@ export function TopRightBar({
             {showQuickProfile && (
               <div
                 class="liquid-glass-surface"
+                role="dialog"
+                aria-label="Your Signature"
                 style={{
                   position: 'absolute',
                   top: '38px',
@@ -245,6 +319,18 @@ export function TopRightBar({
               </div>
             )}
           </div>
+
+          {/* 5b. [ Mobile-Only Landscape Orientation Toggle ] (hidden on desktop via CSS) */}
+          <button
+            type="button"
+            class={`miro-action-pill mobile-only-orientation-btn ${isLandscape ? 'active' : ''}`}
+            data-testid="mobile-landscape-toggle-btn"
+            onClick={handleToggleMobileLandscape}
+            title={isLandscape ? 'Exit Landscape Mode' : 'Switch to Landscape Mode'}
+            aria-label={isLandscape ? 'Exit Landscape Mode' : 'Switch to Landscape Mode'}
+          >
+            <Icon name="rotate-landscape" size={15} />
+          </button>
 
           {/* 6. [ Settings ] */}
           <button

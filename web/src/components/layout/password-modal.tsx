@@ -9,10 +9,11 @@ interface PasswordModalProps {
 }
 
 export function PasswordModal({ isOpen, onSuccess }: PasswordModalProps): VNode | null {
-  if (!isOpen) return null;
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+
+  if (!isOpen) return null;
 
   const handleSubmit = async (e: Event) => {
     e.preventDefault();

@@ -33,13 +33,14 @@
     "tests"
   ],
   "scripts": {
-    "build": "npm run build --workspace=shared && npm run build --workspace=web && npm run build --workspace=agent",
+    "build": "npm run build --workspace=@doks/shared && npm run build --workspace=@doks/web && npm run build --workspace=@doks/agent",
     "build:protected": "node scripts/build-protected.mjs",
     "pack:release": "node scripts/build-protected.mjs",
     "start": "node --max-old-space-size=384 --expose-gc release/doks-server.cjs",
-    "dev": "npm run dev:web",
-    "dev:agent": "npm run dev --workspace=agent",
-    "dev:web": "npm run dev --workspace=web",
+    "dev": "node scripts/dev.mjs",
+    "dev:agent": "npm run dev --workspace=@doks/agent",
+    "dev:web": "npm run dev --workspace=@doks/web",
+    "lint": "npm run typecheck",
     "test": "vitest run --pool=forks --poolOptions.forks.singleFork=true",
     "e2e": "playwright test",
     "check": "npm run build && npm run typecheck && npm run test",
@@ -49,5 +50,8 @@
     "@playwright/test": "^1.64.1",
     "typescript": "^5.7.3",
     "vitest": "^2.1.8"
+  },
+  "dependencies": {
+    "lib0": "^0.2.120"
   }
 }

@@ -397,12 +397,20 @@ export function computeOptimalViewportForNodes(
 
 const getSafeAttachmentUrl = (url?: string, hash?: string): string | undefined => {
   if (url) {
-    if (url.startsWith('blob:') || url.startsWith('/api/attachments/')) return url;
-    if (url.startsWith('data:image/') || url.startsWith('data:application/pdf')) return url;
-    return undefined;
+    const trimmed = url.trim();
+    if (trimmed.startsWith('blob:')) return trimmed;
+    if (/^\/api\/attachments\/[a-f0-9]{64}(?:\?.*)?$/i.test(trimmed)) return trimmed;
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    if (
+      /^data:(image\/(png|jpe?g|gif|webp|bmp|avif)|audio\/(mpeg|mp3|ogg|wav|webm|aac)|video\/(mp4|webm|ogg)|application\/pdf);base64,/i.test(
+        trimmed
+      )
+    ) {
+      return trimmed;
+    }
   }
   if (hash) {
-    const HASH_REGEX = /^[a-f0-9]{64}$/;
+    const HASH_REGEX = /^[a-f0-9]{64}$/i;
     if (HASH_REGEX.test(hash)) return `/api/attachments/${hash}`;
   }
   return undefined;
@@ -1000,9 +1008,20 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         });
       }
     };
+    const handleOrientation = () => {
+      updateSize();
+      setTimeout(updateSize, 120);
+      setTimeout(updateSize, 320);
+    };
     updateSize();
     window.addEventListener('resize', updateSize);
-    return () => window.removeEventListener('resize', updateSize);
+    window.addEventListener('orientationchange', handleOrientation);
+    window.visualViewport?.addEventListener('resize', updateSize);
+    return () => {
+      window.removeEventListener('resize', updateSize);
+      window.removeEventListener('orientationchange', handleOrientation);
+      window.visualViewport?.removeEventListener('resize', updateSize);
+    };
   }, []);
 
   // Kinematic smooth viewport animation state (Miro-Grade Critically Damped RAF)
@@ -1461,87 +1480,235 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     }
   };
 
-  // Mobile / Touch gestures (1-finger pan, 2-finger pinch-zoom via Math.hypot)
+  // Mobile / Touch gestures (UI passthrough, 1-finger pan/tap/node-drag, 2-finger simultaneous pan + pinch-zoom)
   const touchStateRef = useRef<{
+    mode: 'ignore' | 'pan' | 'node-drag' | 'pinch';
     initialDist: number | null;
     initialZoom: number;
+    startX: number;
+    startY: number;
     lastX: number;
     lastY: number;
-    isPinching: boolean;
+    moved: boolean;
+    dragNodeId: string | null;
+    dragOriginX: number;
+    dragOriginY: number;
   }>({
+    mode: 'ignore',
     initialDist: null,
     initialZoom: 1,
+    startX: 0,
+    startY: 0,
     lastX: 0,
     lastY: 0,
-    isPinching: false
+    moved: false,
+    dragNodeId: null,
+    dragOriginX: 0,
+    dragOriginY: 0
   });
 
+  const isTouchOnUiChrome = (target: EventTarget | null): boolean => {
+    if (!(target instanceof HTMLElement)) return false;
+    return Boolean(
+      target.closest(
+        '.miro-board-bar, .miro-actions-bar, .miro-creation-dock-container, .miro-flyout-menu, .miro-flyout-panel, .floating-inspector-bar, .floating-draw-subbar, .canvas-bottom-right-hud, .modal-backdrop, .modal-overlay, .notes-slide-drawer, .palette-overlay, .magnetic-port, .resize-handle, button, input, textarea, select, a'
+      )
+    );
+  };
+
   const handleTouchStart = (e: TouchEvent) => {
-    if (e.cancelable) e.preventDefault();
-    if (e.touches.length === 1) {
-      touchStateRef.current = {
-        initialDist: null,
-        initialZoom: targetViewportRef.current.zoom,
-        lastX: e.touches[0].clientX,
-        lastY: e.touches[0].clientY,
-        isPinching: false
-      };
-    } else if (e.touches.length === 2) {
+    if (isTouchOnUiChrome(e.target)) {
+      touchStateRef.current.mode = 'ignore';
+      return;
+    }
+
+    if (e.touches.length === 2) {
+      if (e.cancelable) e.preventDefault();
       const p1 = e.touches[0];
       const p2 = e.touches[1];
       const dist = Math.hypot(p1.clientX - p2.clientX, p1.clientY - p2.clientY);
+      const midX = (p1.clientX + p2.clientX) / 2;
+      const midY = (p1.clientY + p2.clientY) / 2;
       touchStateRef.current = {
+        mode: 'pinch',
         initialDist: dist,
         initialZoom: targetViewportRef.current.zoom,
-        lastX: (p1.clientX + p2.clientX) / 2,
-        lastY: (p1.clientY + p2.clientY) / 2,
-        isPinching: true
+        startX: midX,
+        startY: midY,
+        lastX: midX,
+        lastY: midY,
+        moved: true,
+        dragNodeId: null,
+        dragOriginX: 0,
+        dragOriginY: 0
+      };
+      return;
+    }
+
+    if (e.touches.length === 1) {
+      const touch = e.touches[0];
+      const targetEl = e.target instanceof HTMLElement ? e.target : null;
+      const nodeBox = targetEl?.closest('.board-node-box') as HTMLElement | null;
+      const touchedNodeId = nodeBox?.getAttribute('data-node-id') || null;
+
+      if (
+        touchedNodeId &&
+        !isViewerMode.value &&
+        !isBoardLockedReadOnly &&
+        activeToolRef.current === 'select'
+      ) {
+        const node = nodeLookupRef.current.get(touchedNodeId);
+        if (node && !node.locked) {
+          touchStateRef.current = {
+            mode: 'node-drag',
+            initialDist: null,
+            initialZoom: targetViewportRef.current.zoom,
+            startX: touch.clientX,
+            startY: touch.clientY,
+            lastX: touch.clientX,
+            lastY: touch.clientY,
+            moved: false,
+            dragNodeId: touchedNodeId,
+            dragOriginX: node.x,
+            dragOriginY: node.y
+          };
+          return;
+        }
+      }
+
+      // Let draw/eraser/line tools receive native pointer/mouse events if not panning
+      if (!isViewerMode.value && (activeToolRef.current === 'draw' || activeToolRef.current === 'eraser' || activeToolRef.current === 'line')) {
+        touchStateRef.current.mode = 'ignore';
+        return;
+      }
+
+      if (e.cancelable) e.preventDefault();
+      touchStateRef.current = {
+        mode: 'pan',
+        initialDist: null,
+        initialZoom: targetViewportRef.current.zoom,
+        startX: touch.clientX,
+        startY: touch.clientY,
+        lastX: touch.clientX,
+        lastY: touch.clientY,
+        moved: false,
+        dragNodeId: null,
+        dragOriginX: 0,
+        dragOriginY: 0
       };
     }
   };
 
   const handleTouchMove = (e: TouchEvent) => {
-    if (e.cancelable) e.preventDefault();
-    if (e.touches.length === 1 && !touchStateRef.current.isPinching) {
+    const state = touchStateRef.current;
+    if (state.mode === 'ignore') return;
+
+    if (e.touches.length === 2 && state.mode === 'pinch' && state.initialDist) {
+      if (e.cancelable) e.preventDefault();
+      const p1 = e.touches[0];
+      const p2 = e.touches[1];
+      const dist = Math.hypot(p1.clientX - p2.clientX, p1.clientY - p2.clientY);
+      const midX = (p1.clientX + p2.clientX) / 2;
+      const midY = (p1.clientY + p2.clientY) / 2;
+      const panDx = midX - state.lastX;
+      const panDy = midY - state.lastY;
+      state.lastX = midX;
+      state.lastY = midY;
+
+      if (dist > 10) {
+        const scale = dist / state.initialDist;
+        const newZoom = Math.min(Math.max(state.initialZoom * scale, 0.05), 4.0);
+        const curZoom = targetViewportRef.current.zoom;
+        const baseX = targetViewportRef.current.x + panDx;
+        const baseY = targetViewportRef.current.y + panDy;
+        const newX = midX - (midX - baseX) * (newZoom / curZoom);
+        const newY = midY - (midY - baseY) * (newZoom / curZoom);
+
+        animateToViewport({ x: newX, y: newY, zoom: newZoom }, true);
+      }
+      return;
+    }
+
+    if (e.touches.length === 1 && state.mode === 'node-drag' && state.dragNodeId) {
       const touch = e.touches[0];
-      const dx = touch.clientX - touchStateRef.current.lastX;
-      const dy = touch.clientY - touchStateRef.current.lastY;
-      touchStateRef.current.lastX = touch.clientX;
-      touchStateRef.current.lastY = touch.clientY;
+      const totalDist = Math.hypot(touch.clientX - state.startX, touch.clientY - state.startY);
+      if (totalDist > 7) {
+        state.moved = true;
+        if (e.cancelable) e.preventDefault();
+        const zoom = targetViewportRef.current.zoom || 1;
+        const dxWorld = Math.round((touch.clientX - state.startX) / zoom);
+        const dyWorld = Math.round((touch.clientY - state.startY) / zoom);
+        const targetMap = yNodes.get(state.dragNodeId);
+        if (targetMap) {
+          boardDoc.transact(() => {
+            targetMap.set('x', state.dragOriginX + dxWorld);
+            targetMap.set('y', state.dragOriginY + dyWorld);
+          }, CANVAS_UNDO_ORIGIN);
+        }
+      }
+      return;
+    }
+
+    if (e.touches.length === 1 && state.mode === 'pan') {
+      if (e.cancelable) e.preventDefault();
+      const touch = e.touches[0];
+      const dx = touch.clientX - state.lastX;
+      const dy = touch.clientY - state.lastY;
+      if (Math.hypot(touch.clientX - state.startX, touch.clientY - state.startY) > 6) {
+        state.moved = true;
+      }
+      state.lastX = touch.clientX;
+      state.lastY = touch.clientY;
 
       animateToViewport({
         x: targetViewportRef.current.x + dx,
         y: targetViewportRef.current.y + dy
       }, true);
-    } else if (e.touches.length === 2 && touchStateRef.current.initialDist) {
-      if (e.cancelable) e.preventDefault();
-      const p1 = e.touches[0];
-      const p2 = e.touches[1];
-      const dist = Math.hypot(p1.clientX - p2.clientX, p1.clientY - p2.clientY);
-      if (dist > 10) {
-        const scale = dist / touchStateRef.current.initialDist;
-        const newZoom = Math.min(Math.max(touchStateRef.current.initialZoom * scale, 0.01), 4.0);
-
-        const midX = (p1.clientX + p2.clientX) / 2;
-        const midY = (p1.clientY + p2.clientY) / 2;
-        const curZoom = targetViewportRef.current.zoom;
-        const newX = midX - (midX - targetViewportRef.current.x) * (newZoom / curZoom);
-        const newY = midY - (midY - targetViewportRef.current.y) * (newZoom / curZoom);
-
-        animateToViewport({ x: newX, y: newY, zoom: newZoom }, true);
-      }
     }
   };
 
   const handleTouchEnd = (e: TouchEvent) => {
+    const state = touchStateRef.current;
+
     if (e.touches.length === 0) {
-      touchStateRef.current.initialDist = null;
-      touchStateRef.current.isPinching = false;
-    } else if (e.touches.length === 1) {
-      touchStateRef.current.initialDist = null;
-      touchStateRef.current.isPinching = false;
-      touchStateRef.current.lastX = e.touches[0].clientX;
-      touchStateRef.current.lastY = e.touches[0].clientY;
+      if (!state.moved && state.mode === 'pan') {
+        const tool = activeToolRef.current;
+        const pos = screenToCanvas(state.startX, state.startY);
+        if (
+          !isViewerMode.value &&
+          !isBoardLockedReadOnly &&
+          (tool === 'sticky' ||
+            tool === 'shape' ||
+            tool === 'text' ||
+            tool === 'frame' ||
+            tool === 'checklist' ||
+            tool === 'kanban' ||
+            tool === 'code' ||
+            tool === 'chart')
+        ) {
+          createNodeAt(tool, pos.x - 100, pos.y - 65, activeColor);
+        } else {
+          setSelectedNodeIds(new Set());
+          setSelectedEdgeId(null);
+          setIsBoardsPopoverOpen(false);
+          setIsExportMenuOpen(false);
+          setActiveFlyout('none');
+        }
+      } else if (!state.moved && state.mode === 'node-drag' && state.dragNodeId) {
+        setSelectedNodeIds(new Set([state.dragNodeId]));
+        setSelectedEdgeId(null);
+      }
+
+      state.mode = 'ignore';
+      state.initialDist = null;
+      state.dragNodeId = null;
+      state.moved = false;
+    } else if (e.touches.length === 1 && state.mode === 'pinch') {
+      state.mode = 'pan';
+      state.initialDist = null;
+      state.lastX = e.touches[0].clientX;
+      state.lastY = e.touches[0].clientY;
+      state.moved = true;
     }
   };
 
@@ -1661,10 +1828,60 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         return;
       }
 
-      // Command palette (Ctrl+P / Ctrl+K) - prevent browser Print dialog
-      if (matchShortcut(e, 'mod+p') || matchShortcut(e, 'mod+k')) {
-        e.preventDefault();
-        isCommandPaletteOpen.value = !isCommandPaletteOpen.value;
+      // Command palette (Ctrl+P / Ctrl+K) is handled globally in app-state.ts to avoid double-toggling
+
+      // Escape: close open canvas modals/popovers/flyouts or deselect active items
+      if (e.code === 'Escape' || e.key === 'Escape') {
+        if (confirmConvertModal.isOpen) {
+          e.preventDefault();
+          setConfirmConvertModal({ isOpen: false, targetScope: 'team' });
+          return;
+        }
+        if (showAiModal) {
+          e.preventDefault();
+          setShowAiModal(false);
+          return;
+        }
+        if (isCreateBoardOpen) {
+          e.preventDefault();
+          setIsCreateBoardOpen(false);
+          return;
+        }
+        if (isBoardSettingsOpen) {
+          e.preventDefault();
+          setIsBoardSettingsOpen(false);
+          setSettingsTargetBoard(null);
+          return;
+        }
+        if (isNotePickerOpen) {
+          e.preventDefault();
+          setIsNotePickerOpen(false);
+          return;
+        }
+        if (isTransferModalOpen) {
+          e.preventDefault();
+          setIsTransferModalOpen(false);
+          return;
+        }
+        if (isLanShareOpen) {
+          e.preventDefault();
+          setIsLanShareOpen(false);
+          return;
+        }
+        if (isBoardsPopoverOpen || isExportMenuOpen || activeFlyout !== 'none') {
+          e.preventDefault();
+          setIsBoardsPopoverOpen(false);
+          setIsExportMenuOpen(false);
+          setActiveFlyout('none');
+          return;
+        }
+        if (selectedNodeIds.size > 0 || selectedEdgeId) {
+          setSelectedNodeIds(new Set());
+          setSelectedEdgeId(null);
+        }
+        if (activeTool !== 'select') {
+          setActiveTool('select');
+        }
         return;
       }
 
@@ -1774,7 +1991,24 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       window.removeEventListener('keydown', handleKeyDown, { capture: true });
       window.removeEventListener('keyup', handleKeyUp);
     };
-  }, [selectedNodeIds, nodesList, isSpacePressed, viewport]);
+  }, [
+    selectedNodeIds,
+    selectedEdgeId,
+    nodesList,
+    isSpacePressed,
+    viewport,
+    activeTool,
+    activeFlyout,
+    isBoardsPopoverOpen,
+    isExportMenuOpen,
+    confirmConvertModal.isOpen,
+    showAiModal,
+    isCreateBoardOpen,
+    isBoardSettingsOpen,
+    isNotePickerOpen,
+    isTransferModalOpen,
+    isLanShareOpen
+  ]);
 
   // Delete all currently selected nodes and edges
   const deleteSelected = () => {
@@ -4056,7 +4290,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
               title="Convert this board to collaborative mode"
             >
               <Icon name="users" size={12} />
-              <span>{t('workspace.moveToShared')}</span>
+              <span class="board-bar-btn-label">{t('workspace.moveToShared')}</span>
             </button>
           )
         ) : (
@@ -4072,7 +4306,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
               title="Copy collaborative board link"
             >
               <Icon name="link" size={12} />
-              <span>{t('share.copyLink')}</span>
+              <span class="board-bar-btn-label">{t('share.copyLink')}</span>
             </button>
 
             {/* Make Private */}
@@ -4083,7 +4317,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                 title="Move back to private solo workspace"
               >
                 <Icon name="lock" size={12} />
-                <span>{t('workspace.makePrivate')}</span>
+                <span class="board-bar-btn-label">{t('workspace.makePrivate')}</span>
               </button>
             )}
           </>
@@ -4099,7 +4333,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
           title="Export (.canvas, .svg, .zip, AI)"
         >
           <Icon name="download" size={14} />
-          <span>{t('topbar.export')}</span>
+          <span class="board-bar-btn-label">{t('topbar.export')}</span>
         </button>
 
         {/* Host-Offline Snapshot Lock Banner */}
@@ -4363,67 +4597,19 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       {/* =========================================================================
           ISLAND 2: LEFT-CENTER VERTICAL MIRO CREATION DOCK
           ========================================================================= */}
-      {!isViewerMode.value && (
-        <div
-          class="miro-creation-dock-container"
-        onMouseDown={(e) => e.stopPropagation()}
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          opacity: isBoardsPopoverOpen ? 0 : 1,
-          pointerEvents: isBoardsPopoverOpen ? 'none' : 'auto',
-          transform: isBoardsPopoverOpen ? 'translateY(-50%) translateX(-14px)' : 'translateY(-50%) translateX(0)',
-          transition: 'all 0.16s ease'
-        }}
-      >
-        <div class="miro-creation-dock liquid-glass-surface">
-          {/* 1. Select (V) */}
-          <button
-            class={`miro-dock-btn ${activeTool === 'select' ? 'active' : ''}`}
-            data-tool="select"
-            onClick={() => {
-              setActiveTool('select');
-              setActiveFlyout('none');
-            }}
-            title={t('dock.select')}
-          >
-            <Icon name="select" size={20} />
-          </button>
+      {!isViewerMode.value && (() => {
+        const isCompactViewport =
+          containerSize.width <= 768 ||
+          (containerSize.height <= 540 && containerSize.width > containerSize.height);
 
-          {/* 2. Hand (H) */}
-          <button
-            class={`miro-dock-btn ${activeTool === 'hand' ? 'active' : ''}`}
-            data-tool="hand"
-            onClick={() => {
-              setActiveTool('hand');
-              setActiveFlyout('none');
-            }}
-            title={t('dock.hand')}
-          >
-            <Icon name="hand" size={20} />
-          </button>
-
-          <div class="miro-dock-divider" />
-
-
-          {/* 3. Sticky Note (S) + Flyout */}
-          <div class="miro-dock-tool-wrapper">
-            <button
-              class={`miro-dock-btn ${activeTool === 'sticky' ? 'active' : ''}`}
-              data-tool="sticky"
-              onClick={() => {
-                if (activeTool === 'sticky') {
-                  setActiveFlyout(activeFlyout === 'sticky' ? 'none' : 'sticky');
-                } else {
-                  setActiveTool('sticky');
-                  setActiveFlyout('none');
-                }
-              }}
-              title={t('dock.sticky')}
-            >
-              <Icon name="sticky" size={20} />
-            </button>
-            {activeFlyout === 'sticky' && (
-              <div class="miro-flyout-menu liquid-glass-surface">
+        const renderFlyout = (kind: 'sticky' | 'shape' | 'arrow' | 'draw' | 'widgets') => {
+          if (kind === 'sticky') {
+            return (
+              <div
+                class="miro-flyout-menu liquid-glass-surface"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+              >
                 <div class="miro-flyout-title">{t('dock.sticky_color')}</div>
                 <div class="miro-sticky-swatch-grid">
                   {Object.entries(CANVAS_COLORS).filter(([k]) => k !== 'default').map(([key, hex]) => (
@@ -4441,28 +4627,15 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                   ))}
                 </div>
               </div>
-            )}
-          </div>
-
-          {/* 4. Shapes (R) + Flyout */}
-          <div class="miro-dock-tool-wrapper">
-            <button
-              class={`miro-dock-btn ${activeTool === 'shape' ? 'active' : ''}`}
-              data-tool="shape"
-              onClick={() => {
-                if (activeTool === 'shape') {
-                  setActiveFlyout(activeFlyout === 'shape' ? 'none' : 'shape');
-                } else {
-                  setActiveTool('shape');
-                  setActiveFlyout('none');
-                }
-              }}
-              title={t('dock.shapes')}
-            >
-              <Icon name="shape" size={20} />
-            </button>
-            {activeFlyout === 'shape' && (
-              <div class="miro-flyout-menu liquid-glass-surface">
+            );
+          }
+          if (kind === 'shape') {
+            return (
+              <div
+                class="miro-flyout-menu liquid-glass-surface"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+              >
                 <div class="miro-flyout-title">{t('dock.shape_type')}</div>
                 <div class="miro-shape-grid">
                   <button
@@ -4491,24 +4664,15 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                   </button>
                 </div>
               </div>
-            )}
-          </div>
-
-          {/* 5. Connection / Arrow (C) + Flyout */}
-          <div class="miro-dock-tool-wrapper">
-            <button
-              class={`miro-dock-btn ${activeTool === 'arrow' ? 'active' : ''}`}
-              data-tool="arrow"
-              onClick={() => {
-                setActiveTool('arrow');
-                setActiveFlyout(activeFlyout === 'arrow' ? 'none' : 'arrow');
-              }}
-              title="Arrow Connector (C)"
-            >
-              <Icon name="arrow" size={20} />
-            </button>
-            {activeFlyout === 'arrow' && (
-              <div class="miro-flyout-menu liquid-glass-surface">
+            );
+          }
+          if (kind === 'arrow') {
+            return (
+              <div
+                class="miro-flyout-menu liquid-glass-surface"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+              >
                 <div class="miro-flyout-title">{t('dock.line_type')}</div>
                 <div class="miro-line-types">
                   <button
@@ -4540,56 +4704,16 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                   </button>
                 </div>
               </div>
-            )}
-          </div>
-
-          {/* 5b. Straight Line (L) */}
-          <div class="miro-dock-tool-wrapper">
-            <button
-              class={`miro-dock-btn ${activeTool === 'line' ? 'active' : ''}`}
-              data-tool="line"
-              onClick={() => {
-                activeToolRef.current = 'line';
-                setActiveTool('line');
-                setActiveFlyout('none');
-              }}
-              title="Straight Line (L)"
-            >
-              <Icon name="line" size={20} />
-            </button>
-          </div>
-
-          {/* 6. Pen / Brush / Highlighter / Eraser (P / E) + Flyout */}
-          <div class="miro-dock-tool-wrapper">
-            <button
-              class={`miro-dock-btn ${activeTool === 'draw' || activeTool === 'eraser' ? 'active' : ''}`}
-              data-tool="draw"
-              style={{ position: 'relative' }}
-              onClick={() => {
-                activeToolRef.current = 'draw';
-                setActiveTool('draw');
-                setActiveFlyout(activeFlyout === 'draw' ? 'none' : 'draw');
-              }}
-              title={t('dock.pen')}
-            >
-              <Icon name={activeTool === 'eraser' ? 'eraser' : 'pen'} size={20} />
-              {activeTool !== 'eraser' && (
-                <span
-                  style={{
-                    position: 'absolute',
-                    bottom: '4px',
-                    right: '4px',
-                    width: '6px',
-                    height: '6px',
-                    borderRadius: '50%',
-                    backgroundColor: drawColor,
-                    border: '1px solid rgba(0,0,0,0.5)'
-                  }}
-                />
-              )}
-            </button>
-            {activeFlyout === 'draw' && (
-              <div class="miro-flyout-menu liquid-glass-surface" style={{ width: '220px' }}>
+            );
+          }
+          if (kind === 'draw') {
+            return (
+              <div
+                class="miro-flyout-menu liquid-glass-surface"
+                style={{ width: '220px' }}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+              >
                 <div class="miro-flyout-title">{t('dock.draw')}</div>
                 <div class="miro-draw-modes">
                   <button
@@ -4634,166 +4758,324 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                   ))}
                 </div>
               </div>
-            )}
-          </div>
-
-          {/* 7. Text (T) */}
-          <button
-            class={`miro-dock-btn ${activeTool === 'text' ? 'active' : ''}`}
-            data-tool="text"
-            onClick={() => {
-              setActiveTool('text');
-              setActiveFlyout('none');
-            }}
-            title={t('dock.text')}
-          >
-            <Icon name="text" size={20} />
-          </button>
-
-          {/* 8. Frame (F) */}
-          <button
-            class={`miro-dock-btn ${activeTool === 'frame' ? 'active' : ''}`}
-            data-tool="frame"
-            onClick={() => {
-              setActiveTool('frame');
-              setActiveFlyout('none');
-            }}
-            title={t('dock.frame')}
-          >
-            <Icon name="frame" size={20} />
-          </button>
-
-          <div class="miro-dock-divider" />
-
-          {/* 9. Widgets (+) Menu */}
-          <div class="miro-dock-tool-wrapper">
-            <button
-              class={`miro-dock-btn ${activeFlyout === 'widgets' || activeTool === 'checklist' || activeTool === 'kanban' || activeTool === 'code' ? 'active' : ''}`}
-              data-tool="widgets"
-              onClick={() => {
-                setActiveFlyout(activeFlyout === 'widgets' ? 'none' : 'widgets');
-              }}
-              title={t('dock.widgets')}
+            );
+          }
+          return (
+            <div
+              class="miro-flyout-panel miro-widgets-flyout liquid-glass-surface"
+              style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '160px', padding: '6px' }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
             >
-              <Icon name="plus" size={20} />
-            </button>
+              <button
+                type="button"
+                class="miro-flyout-item-btn"
+                style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 10px', background: 'transparent', border: 'none', color: '#f1f5f9', fontSize: '13px', cursor: 'pointer', borderRadius: '6px', textAlign: 'left' }}
+                onClick={() => {
+                  const cx = (window.innerWidth / 2 - viewport.x) / viewport.zoom;
+                  const cy = (window.innerHeight / 2 - viewport.y) / viewport.zoom;
+                  createNodeAt('checklist', cx - 140, cy - 110);
+                  setActiveFlyout('none');
+                }}
+              >
+                <Icon name="checklist" size={16} />
+                <span>{t('dock.checklist')}</span>
+              </button>
+              <button
+                type="button"
+                class="miro-flyout-item-btn"
+                style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 10px', background: 'transparent', border: 'none', color: '#f1f5f9', fontSize: '13px', cursor: 'pointer', borderRadius: '6px', textAlign: 'left' }}
+                onClick={() => {
+                  const cx = (window.innerWidth / 2 - viewport.x) / viewport.zoom;
+                  const cy = (window.innerHeight / 2 - viewport.y) / viewport.zoom;
+                  createNodeAt('kanban', cx - 140, cy - 210);
+                  setActiveFlyout('none');
+                }}
+              >
+                <Icon name="kanban" size={16} />
+                <span>{t('dock.kanban')}</span>
+              </button>
+              <button
+                type="button"
+                class="miro-flyout-item-btn"
+                style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 10px', background: 'transparent', border: 'none', color: '#f1f5f9', fontSize: '13px', cursor: 'pointer', borderRadius: '6px', textAlign: 'left' }}
+                onClick={() => {
+                  const cx = (window.innerWidth / 2 - viewport.x) / viewport.zoom;
+                  const cy = (window.innerHeight / 2 - viewport.y) / viewport.zoom;
+                  createNodeAt('code', cx - 180, cy - 110);
+                  setActiveFlyout('none');
+                }}
+              >
+                <Icon name="code" size={16} />
+                <span>{t('dock.code')}</span>
+              </button>
+              <button
+                type="button"
+                class="miro-flyout-item-btn"
+                style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 10px', background: 'transparent', border: 'none', color: '#f1f5f9', fontSize: '13px', cursor: 'pointer', borderRadius: '6px', textAlign: 'left' }}
+                onClick={() => {
+                  const cx = (window.innerWidth / 2 - viewport.x) / viewport.zoom;
+                  const cy = (window.innerHeight / 2 - viewport.y) / viewport.zoom;
+                  createNodeAt('chart', cx - 190, cy - 180);
+                  setActiveFlyout('none');
+                }}
+              >
+                <Icon name="chart" size={16} />
+                <span>{t('dock.chart')}</span>
+              </button>
+            </div>
+          );
+        };
 
-            {activeFlyout === 'widgets' && (
-              <div class="miro-flyout-panel miro-widgets-flyout liquid-glass-surface" style={{ display: 'flex', flexDirection: 'column', gap: '4px', minWidth: '160px', padding: '6px' }}>
+        return (
+          <>
+            <div
+              class="miro-creation-dock-container"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                opacity: isBoardsPopoverOpen ? 0 : 1,
+                pointerEvents: isBoardsPopoverOpen ? 'none' : 'auto',
+                transform: isBoardsPopoverOpen ? 'translateY(-50%) translateX(-14px)' : 'translateY(-50%) translateX(0)',
+                transition: 'all 0.16s ease'
+              }}
+            >
+              <div class="miro-creation-dock liquid-glass-surface">
+                {/* 1. Select (V) */}
                 <button
-                  type="button"
-                  class="miro-flyout-item-btn"
-                  style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 10px', background: 'transparent', border: 'none', color: '#f1f5f9', fontSize: '13px', cursor: 'pointer', borderRadius: '6px', textAlign: 'left' }}
+                  class={`miro-dock-btn ${activeTool === 'select' ? 'active' : ''}`}
+                  data-tool="select"
                   onClick={() => {
-                    const cx = (window.innerWidth / 2 - viewport.x) / viewport.zoom;
-                    const cy = (window.innerHeight / 2 - viewport.y) / viewport.zoom;
-                    createNodeAt('checklist', cx - 140, cy - 110);
+                    setActiveTool('select');
                     setActiveFlyout('none');
                   }}
+                  title={t('dock.select')}
                 >
-                  <Icon name="checklist" size={16} />
-                  <span>{t('dock.checklist')}</span>
+                  <Icon name="select" size={20} />
                 </button>
+
+                {/* 2. Hand (H) */}
                 <button
-                  type="button"
-                  class="miro-flyout-item-btn"
-                  style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 10px', background: 'transparent', border: 'none', color: '#f1f5f9', fontSize: '13px', cursor: 'pointer', borderRadius: '6px', textAlign: 'left' }}
+                  class={`miro-dock-btn ${activeTool === 'hand' ? 'active' : ''}`}
+                  data-tool="hand"
                   onClick={() => {
-                    const cx = (window.innerWidth / 2 - viewport.x) / viewport.zoom;
-                    const cy = (window.innerHeight / 2 - viewport.y) / viewport.zoom;
-                    createNodeAt('kanban', cx - 140, cy - 210);
+                    setActiveTool('hand');
                     setActiveFlyout('none');
                   }}
+                  title={t('dock.hand')}
                 >
-                  <Icon name="kanban" size={16} />
-                  <span>{t('dock.kanban')}</span>
+                  <Icon name="hand" size={20} />
                 </button>
+
+                <div class="miro-dock-divider" />
+
+
+                {/* 3. Sticky Note (S) + Flyout */}
+                <div class="miro-dock-tool-wrapper">
+                  <button
+                    class={`miro-dock-btn ${activeTool === 'sticky' ? 'active' : ''}`}
+                    data-tool="sticky"
+                    onClick={() => {
+                      if (activeTool === 'sticky') {
+                        setActiveFlyout(activeFlyout === 'sticky' ? 'none' : 'sticky');
+                      } else {
+                        setActiveTool('sticky');
+                        setActiveFlyout('none');
+                      }
+                    }}
+                    title={t('dock.sticky')}
+                  >
+                    <Icon name="sticky" size={20} />
+                  </button>
+                  {!isCompactViewport && activeFlyout === 'sticky' && renderFlyout('sticky')}
+                </div>
+
+                {/* 4. Shapes (R) + Flyout */}
+                <div class="miro-dock-tool-wrapper">
+                  <button
+                    class={`miro-dock-btn ${activeTool === 'shape' ? 'active' : ''}`}
+                    data-tool="shape"
+                    onClick={() => {
+                      if (activeTool === 'shape') {
+                        setActiveFlyout(activeFlyout === 'shape' ? 'none' : 'shape');
+                      } else {
+                        setActiveTool('shape');
+                        setActiveFlyout('none');
+                      }
+                    }}
+                    title={t('dock.shapes')}
+                  >
+                    <Icon name="shape" size={20} />
+                  </button>
+                  {!isCompactViewport && activeFlyout === 'shape' && renderFlyout('shape')}
+                </div>
+
+                {/* 5. Connection / Arrow (C) + Flyout */}
+                <div class="miro-dock-tool-wrapper">
+                  <button
+                    class={`miro-dock-btn ${activeTool === 'arrow' ? 'active' : ''}`}
+                    data-tool="arrow"
+                    onClick={() => {
+                      setActiveTool('arrow');
+                      setActiveFlyout(activeFlyout === 'arrow' ? 'none' : 'arrow');
+                    }}
+                    title="Arrow Connector (C)"
+                  >
+                    <Icon name="arrow" size={20} />
+                  </button>
+                  {!isCompactViewport && activeFlyout === 'arrow' && renderFlyout('arrow')}
+                </div>
+
+                {/* 5b. Straight Line (L) */}
+                <div class="miro-dock-tool-wrapper">
+                  <button
+                    class={`miro-dock-btn ${activeTool === 'line' ? 'active' : ''}`}
+                    data-tool="line"
+                    onClick={() => {
+                      activeToolRef.current = 'line';
+                      setActiveTool('line');
+                      setActiveFlyout('none');
+                    }}
+                    title="Straight Line (L)"
+                  >
+                    <Icon name="line" size={20} />
+                  </button>
+                </div>
+
+                {/* 6. Pen / Brush / Highlighter / Eraser (P / E) + Flyout */}
+                <div class="miro-dock-tool-wrapper">
+                  <button
+                    class={`miro-dock-btn ${activeTool === 'draw' || activeTool === 'eraser' ? 'active' : ''}`}
+                    data-tool="draw"
+                    style={{ position: 'relative' }}
+                    onClick={() => {
+                      activeToolRef.current = 'draw';
+                      setActiveTool('draw');
+                      setActiveFlyout(activeFlyout === 'draw' ? 'none' : 'draw');
+                    }}
+                    title={t('dock.pen')}
+                  >
+                    <Icon name={activeTool === 'eraser' ? 'eraser' : 'pen'} size={20} />
+                    {activeTool !== 'eraser' && (
+                      <span
+                        style={{
+                          position: 'absolute',
+                          bottom: '4px',
+                          right: '4px',
+                          width: '6px',
+                          height: '6px',
+                          borderRadius: '50%',
+                          backgroundColor: drawColor,
+                          border: '1px solid rgba(0,0,0,0.5)'
+                        }}
+                      />
+                    )}
+                  </button>
+                  {!isCompactViewport && activeFlyout === 'draw' && renderFlyout('draw')}
+                </div>
+
+                {/* 7. Text (T) */}
                 <button
-                  type="button"
-                  class="miro-flyout-item-btn"
-                  style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 10px', background: 'transparent', border: 'none', color: '#f1f5f9', fontSize: '13px', cursor: 'pointer', borderRadius: '6px', textAlign: 'left' }}
+                  class={`miro-dock-btn ${activeTool === 'text' ? 'active' : ''}`}
+                  data-tool="text"
                   onClick={() => {
-                    const cx = (window.innerWidth / 2 - viewport.x) / viewport.zoom;
-                    const cy = (window.innerHeight / 2 - viewport.y) / viewport.zoom;
-                    createNodeAt('code', cx - 180, cy - 110);
+                    setActiveTool('text');
                     setActiveFlyout('none');
                   }}
+                  title={t('dock.text')}
                 >
-                  <Icon name="code" size={16} />
-                  <span>{t('dock.code')}</span>
+                  <Icon name="text" size={20} />
                 </button>
+
+                {/* 8. Frame (F) */}
                 <button
-                  type="button"
-                  class="miro-flyout-item-btn"
-                  style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 10px', background: 'transparent', border: 'none', color: '#f1f5f9', fontSize: '13px', cursor: 'pointer', borderRadius: '6px', textAlign: 'left' }}
+                  class={`miro-dock-btn ${activeTool === 'frame' ? 'active' : ''}`}
+                  data-tool="frame"
                   onClick={() => {
-                    const cx = (window.innerWidth / 2 - viewport.x) / viewport.zoom;
-                    const cy = (window.innerHeight / 2 - viewport.y) / viewport.zoom;
-                    createNodeAt('chart', cx - 190, cy - 180);
+                    setActiveTool('frame');
                     setActiveFlyout('none');
                   }}
+                  title={t('dock.frame')}
                 >
-                  <Icon name="chart" size={16} />
-                  <span>{t('dock.chart')}</span>
+                  <Icon name="frame" size={20} />
+                </button>
+
+                <div class="miro-dock-divider" />
+
+                {/* 9. Widgets (+) Menu */}
+                <div class="miro-dock-tool-wrapper">
+                  <button
+                    class={`miro-dock-btn ${activeFlyout === 'widgets' || activeTool === 'checklist' || activeTool === 'kanban' || activeTool === 'code' ? 'active' : ''}`}
+                    data-tool="widgets"
+                    onClick={() => {
+                      setActiveFlyout(activeFlyout === 'widgets' ? 'none' : 'widgets');
+                    }}
+                    title={t('dock.widgets')}
+                  >
+                    <Icon name="plus" size={20} />
+                  </button>
+
+                  {!isCompactViewport && activeFlyout === 'widgets' && renderFlyout('widgets')}
+                </div>
+
+                <div class="miro-dock-divider" />
+
+                {/* 10. Mindmap & Auto-Diagrams (M) */}
+                <button
+                  class="miro-dock-btn"
+                  onClick={() => setIsAutoDiagramModalOpen(true)}
+                  title={t('dock.mindmap')}
+                >
+                  <Icon name="sparkles" size={20} />
+                </button>
+
+                {/* 10. Upload Document / Media (U / I) */}
+                <button
+                  class="miro-dock-btn"
+                  onClick={() => fileAttachmentInputRef.current?.click()}
+                  title={t('dock.upload')}
+                >
+                  <Icon name="upload" size={20} />
+                </button>
+                <input
+                  type="file"
+                  ref={fileAttachmentInputRef}
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const file = (e.target as HTMLInputElement).files?.[0];
+                    if (file) {
+                      const centerX = (window.innerWidth / 2 - viewport.x) / viewport.zoom;
+                      const centerY = (window.innerHeight / 2 - viewport.y) / viewport.zoom;
+                      handleUploadFileToBoard(file, centerX - 100, centerY - 80);
+                    }
+                  }}
+                />
+              </div>
+
+              {/* Compact Undo / Redo Pill below the Creation Dock */}
+              <div class="miro-undo-redo-pill liquid-glass-surface">
+                <button
+                  class="miro-undo-btn hud-btn"
+                  onClick={() => undoManagerRef.current?.undo()}
+                  title={t('dock.undo')}
+                >
+                  <Icon name="undo" size={16} />
+                </button>
+                <div class="miro-dock-divider-v" />
+                <button
+                  class="miro-undo-btn hud-btn"
+                  onClick={() => undoManagerRef.current?.redo()}
+                  title={t('dock.redo')}
+                >
+                  <Icon name="redo" size={16} />
                 </button>
               </div>
-            )}
-          </div>
+            </div>
 
-          <div class="miro-dock-divider" />
-
-          {/* 10. Mindmap & Auto-Diagrams (M) */}
-          <button
-            class="miro-dock-btn"
-            onClick={() => setIsAutoDiagramModalOpen(true)}
-            title={t('dock.mindmap')}
-          >
-            <Icon name="sparkles" size={20} />
-          </button>
-
-          {/* 10. Upload Document / Media (U / I) */}
-          <button
-            class="miro-dock-btn"
-            onClick={() => fileAttachmentInputRef.current?.click()}
-            title={t('dock.upload')}
-          >
-            <Icon name="upload" size={20} />
-          </button>
-          <input
-            type="file"
-            ref={fileAttachmentInputRef}
-            style={{ display: 'none' }}
-            onChange={(e) => {
-              const file = (e.target as HTMLInputElement).files?.[0];
-              if (file) {
-                const centerX = (window.innerWidth / 2 - viewport.x) / viewport.zoom;
-                const centerY = (window.innerHeight / 2 - viewport.y) / viewport.zoom;
-                handleUploadFileToBoard(file, centerX - 100, centerY - 80);
-              }
-            }}
-          />
-        </div>
-
-        {/* Compact Undo / Redo Pill below the Creation Dock */}
-        <div class="miro-undo-redo-pill liquid-glass-surface">
-          <button
-            class="miro-undo-btn hud-btn"
-            onClick={() => undoManagerRef.current?.undo()}
-            title={t('dock.undo')}
-          >
-            <Icon name="undo" size={16} />
-          </button>
-          <div class="miro-dock-divider-v" />
-          <button
-            class="miro-undo-btn hud-btn"
-            onClick={() => undoManagerRef.current?.redo()}
-            title={t('dock.redo')}
-          >
-            <Icon name="redo" size={16} />
-          </button>
-        </div>
-      </div>
-      )}
+            {isCompactViewport && activeFlyout !== 'none' && renderFlyout(activeFlyout)}
+          </>
+        );
+      })()}
 
       {/* Freehand Drawing Sub-Bar */}
       {!isViewerMode.value && activeTool === 'draw' && (
@@ -4872,15 +5154,17 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         if (hasOnlyDrawings) return null;
 
         const minTopClearance = 88;
-        const isToolbarFlipped = selectionBounds.y - 54 < minTopClearance;
+        const isToolbarFlipped = selectionBounds.y - 84 < minTopClearance;
+        const rawCenterX = selectionBounds.x + selectionBounds.width / 2;
+        const clampedCenterX = Math.max(260, Math.min(containerSize.width - 260, rawCenterX));
         return (
           <div
             class="floating-inspector-bar liquid-glass-surface"
             style={{
-              left: `${selectionBounds.x + selectionBounds.width / 2}px`,
+              left: `${containerSize.width > 540 ? clampedCenterX : containerSize.width / 2}px`,
               top: isToolbarFlipped
-                ? `${selectionBounds.y + selectionBounds.height + 14}px`
-                : `${selectionBounds.y - 14}px`,
+                ? `${selectionBounds.y + selectionBounds.height + 44}px`
+                : `${selectionBounds.y - 44}px`,
               transform: isToolbarFlipped ? 'translate(-50%, 0)' : 'translate(-50%, -100%)'
             }}
             onMouseDown={(e) => e.stopPropagation()}
@@ -5675,7 +5959,11 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
               ) : isImage ? (
                 <div class="node-image-container" onMouseDown={(e) => handleNodePointerDown(node, e as any)}>
                   <img
-                    src={node.fileDataUrl || node.imageUrl || (node.fileHash ? `/api/attachments/${node.fileHash}` : '')}
+                    src={
+                      getSafeAttachmentUrl(node.fileDataUrl, undefined) ||
+                      getSafeAttachmentUrl(node.imageUrl, node.fileHash) ||
+                      ''
+                    }
                     alt={node.fileName || node.text || t('canvas.screenshot')}
                     class="node-rendered-img"
                     style={{ width: '100%', height: '100%', objectFit: 'fill', pointerEvents: 'none' }}
@@ -5685,17 +5973,18 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                 (() => {
                   const isAud = (node.fileName || '').match(/\.(mp3|ogg|wav)$/i);
                   const isVid = (node.fileName || '').match(/\.(mp4|webm)$/i);
+                  const safeMediaUrl = getSafeAttachmentUrl(node.fileDataUrl, node.fileHash);
                   if (isAud) {
                     return (
                       <div class="node-media-container" onMouseDown={(e) => e.stopPropagation()}>
-                        <audio controls src={node.fileDataUrl || `/api/attachments/${node.fileHash}`} style={{ width: '100%' }} />
+                        <audio controls src={safeMediaUrl || ''} style={{ width: '100%' }} />
                       </div>
                     );
                   }
                   if (isVid) {
                     return (
                       <div class="node-media-container" onMouseDown={(e) => e.stopPropagation()}>
-                        <video controls src={node.fileDataUrl || `/api/attachments/${node.fileHash}`} style={{ width: '100%', maxHeight: '100%' }} />
+                        <video controls src={safeMediaUrl || ''} style={{ width: '100%', maxHeight: '100%' }} />
                       </div>
                     );
                   }
@@ -5826,13 +6115,13 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                               <span>Export</span>
                             </button>
                           )}
-                          {(node.fileDataUrl || node.fileHash) && (
+                          {safeMediaUrl && (
                             <a
-                              href={node.fileDataUrl || `/api/attachments/${node.fileHash}`}
+                              href={safeMediaUrl}
                               download={node.fileName || 'file'}
                               class="node-file-btn"
                               target="_blank"
-                              rel="noopener"
+                              rel="noopener noreferrer"
                               title={t('common.download')}
                             >
                               <Icon name="download" size={12} />

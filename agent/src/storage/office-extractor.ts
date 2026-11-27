@@ -38,7 +38,8 @@ function readZipEntry(buf: Buffer, matcher: (filename: string) => boolean): stri
     if (eocdOffset === -1) return results;
 
     const cdOffset = buf.readUInt32LE(eocdOffset + 16);
-    const cdEntries = buf.readUInt16LE(eocdOffset + 10);
+    const cdEntries = Math.min(buf.readUInt16LE(eocdOffset + 10), 2048);
+    if (cdOffset >= buf.length) return results;
     let ptr = cdOffset;
 
     for (let e = 0; e < cdEntries && ptr + 46 <= buf.length; e++) {
@@ -49,20 +50,25 @@ function readZipEntry(buf: Buffer, matcher: (filename: string) => boolean): stri
       const extraLen = buf.readUInt16LE(ptr + 30);
       const commentLen = buf.readUInt16LE(ptr + 32);
       const localHeaderOffset = buf.readUInt32LE(ptr + 42);
+      if (ptr + 46 + nameLen > buf.length) break;
       const name = buf.toString('utf8', ptr + 46, ptr + 46 + nameLen);
 
       if (matcher(name) && localHeaderOffset + 30 <= buf.length) {
         const lNameLen = buf.readUInt16LE(localHeaderOffset + 26);
         const lExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
         const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
-        const slice = buf.subarray(dataStart, dataStart + compSize);
-        const raw =
-          method === 8
-            ? zlib.inflateRawSync(slice, { maxOutputLength: 8 * 1024 * 1024 })
-            : slice;
-        results.push(raw.toString('utf8'));
+        if (dataStart >= 0 && dataStart + compSize <= buf.length) {
+          const slice = buf.subarray(dataStart, dataStart + compSize);
+          const raw =
+            method === 8
+              ? zlib.inflateRawSync(slice, { maxOutputLength: 8 * 1024 * 1024 })
+              : slice;
+          results.push(raw.toString('utf8'));
+        }
       }
-      ptr += 46 + nameLen + extraLen + commentLen;
+      const nextPtr = ptr + 46 + nameLen + extraLen + commentLen;
+      if (nextPtr <= ptr) break;
+      ptr = nextPtr;
     }
   } catch {}
   return results;
@@ -93,7 +99,8 @@ function readZipEntriesMap(buf: Buffer, matcher: (filename: string) => boolean):
     if (eocdOffset === -1) return map;
 
     const cdOffset = buf.readUInt32LE(eocdOffset + 16);
-    const cdEntries = buf.readUInt16LE(eocdOffset + 10);
+    const cdEntries = Math.min(buf.readUInt16LE(eocdOffset + 10), 2048);
+    if (cdOffset >= buf.length) return map;
     let ptr = cdOffset;
 
     for (let e = 0; e < cdEntries && ptr + 46 <= buf.length; e++) {
@@ -104,6 +111,7 @@ function readZipEntriesMap(buf: Buffer, matcher: (filename: string) => boolean):
       const extraLen = buf.readUInt16LE(ptr + 30);
       const commentLen = buf.readUInt16LE(ptr + 32);
       const localHeaderOffset = buf.readUInt32LE(ptr + 42);
+      if (ptr + 46 + nameLen > buf.length) break;
       const rawName = buf.toString('utf8', ptr + 46, ptr + 46 + nameLen);
       const name = rawName.replace(/\\/g, '/');
 
@@ -112,17 +120,21 @@ function readZipEntriesMap(buf: Buffer, matcher: (filename: string) => boolean):
           const lNameLen = buf.readUInt16LE(localHeaderOffset + 26);
           const lExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
           const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
-          const slice = buf.subarray(dataStart, dataStart + compSize);
-          const raw =
-            method === 8
-              ? zlib.inflateRawSync(slice, { maxOutputLength: 8 * 1024 * 1024 })
-              : slice;
-          map.set(name, raw.toString('utf8'));
+          if (dataStart >= 0 && dataStart + compSize <= buf.length) {
+            const slice = buf.subarray(dataStart, dataStart + compSize);
+            const raw =
+              method === 8
+                ? zlib.inflateRawSync(slice, { maxOutputLength: 8 * 1024 * 1024 })
+                : slice;
+            map.set(name, raw.toString('utf8'));
+          }
         } catch {
           // Continue loop even if one entry fails
         }
       }
-      ptr += 46 + nameLen + extraLen + commentLen;
+      const nextPtr = ptr + 46 + nameLen + extraLen + commentLen;
+      if (nextPtr <= ptr) break;
+      ptr = nextPtr;
     }
   } catch (err) {
     console.error('[OfficeExtractor] ZIP read error:', err);

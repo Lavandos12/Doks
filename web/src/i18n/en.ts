@@ -119,7 +119,7 @@ export const en = {
   'dock.eraser': 'Eraser (E)',
   'dock.text': 'Text (T)',
   'dock.frame': 'Frame / Container (F)',
-  'dock.widgets': 'Widgets: Checklist, Table, Kanban, Code, Chart (+)',
+  'dock.widgets': 'Widgets: Checklist, Kanban, Code, Chart (+)',
   'dock.checklist': 'Checklist',
   'dock.table': 'Table',
   'dock.kanban': 'Kanban Column',

@@ -1,6 +1,6 @@
 import { h, VNode } from 'preact';
 import { useState, useEffect } from 'preact/hooks';
-import { agentStatus, currentScope } from '../../state/app-state.js';
+import { agentStatus, currentScope, getMyAccount, updateMyAccount } from '../../state/app-state.js';
 import { Icon } from '../../ui/icons.js';
 import { showToast } from '../../ui/toast.js';
 import { api } from '../../api/client.js';
@@ -40,37 +40,57 @@ export function SettingsModal({
   snapToGrid = false,
   onSetSnapToGrid
 }: SettingsModalProps): VNode | null {
-  if (!isOpen) return null;
-
   const [activeTab, setActiveTab] = useState<'profile' | 'canvas' | 'backup'>('profile');
-  const [name, setName] = useState<string>(() => {
-    return localStorage.getItem('doks_member_name') || agentStatus.value?.memberName || t('settings.user_default');
-  });
-  const [color, setColor] = useState<string>(() => {
-    return localStorage.getItem('doks_member_color') || agentStatus.value?.memberColor || '#8b5cf6';
-  });
+  const [name, setName] = useState<string>(() => getMyAccount().displayName);
+  const [color, setColor] = useState<string>(() => getMyAccount().avatarColor);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const acc = getMyAccount();
+    setName(acc.displayName);
+    setColor(acc.avatarColor);
+
+    const handleProfileUpdated = () => {
+      const latest = getMyAccount();
+      setName(latest.displayName);
+      setColor(latest.avatarColor);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('doks_profile_updated', handleProfileUpdated);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('doks_profile_updated', handleProfileUpdated);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
 
   const handleSaveProfile = async () => {
     const trimmed = name.trim() || t('settings.user_default');
-    localStorage.setItem('doks_member_name', trimmed);
-    localStorage.setItem('doks_display_name', trimmed);
-    localStorage.setItem('doks_member_color', color);
-    localStorage.setItem('doks_cursor_color', color);
+    const updated = updateMyAccount(trimmed, color);
+    setName(updated.displayName);
+    setColor(updated.avatarColor);
     if (agentStatus.value) {
       agentStatus.value = {
         ...agentStatus.value,
-        memberName: trimmed,
-        memberColor: color
+        memberName: updated.displayName,
+        memberColor: updated.avatarColor
       };
     }
     try {
       await api.fetch('/api/profile', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ memberName: trimmed, memberColor: color })
+        body: JSON.stringify({ memberName: updated.displayName, memberColor: updated.avatarColor })
       });
     } catch {}
-    window.dispatchEvent(new Event('doks_profile_updated'));
     showToast(t('settings.save_profile'));
   };
 
@@ -92,7 +112,7 @@ export function SettingsModal({
   };
 
   return (
-    <div class="settings-modal-backdrop" onClick={onClose}>
+    <div class="settings-modal-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label={t('settings.title')}>
       <div class="settings-modal-card liquid-glass-surface" onClick={(e) => e.stopPropagation()}>
         {/* Header */}
         <div class="modal-header">
@@ -140,6 +160,9 @@ export function SettingsModal({
                   type="text"
                   value={name}
                   onInput={(e) => setName((e.target as HTMLInputElement).value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleSaveProfile();
+                  }}
                   placeholder={t('settings.name_placeholder')}
                 />
               </div>

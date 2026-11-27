@@ -117,11 +117,27 @@ export class SnapshotManager {
   }
 
   /**
+   * Resolves a snapshot ID safely inside snapshotsDir, rejecting path traversal attempts.
+   */
+  private resolveSafeSnapshotDir(snapshotId: string): string | null {
+    if (!snapshotId || typeof snapshotId !== 'string') return null;
+    if (snapshotId.includes('/') || snapshotId.includes('\\') || snapshotId.includes('..') || snapshotId.includes('\0')) {
+      return null;
+    }
+    const baseDir = path.resolve(this.snapshotsDir);
+    const resolved = path.resolve(baseDir, snapshotId);
+    if (!resolved.startsWith(baseDir + path.sep)) {
+      return null;
+    }
+    return resolved;
+  }
+
+  /**
    * Restores a document (or all documents) from a snapshot.
    */
   public restoreSnapshot(snapshotId: string, targetDocName?: string): boolean {
-    const snapDir = path.join(this.snapshotsDir, snapshotId);
-    if (!fs.existsSync(snapDir)) return false;
+    const snapDir = this.resolveSafeSnapshotDir(snapshotId);
+    if (!snapDir || !fs.existsSync(snapDir)) return false;
 
     try {
       const files = fs.readdirSync(snapDir).filter((f) => f.endsWith('.bin'));
@@ -306,7 +322,8 @@ export class SnapshotManager {
     // Delete snapshots not in toKeep
     for (const snap of snapshots) {
       if (!toKeep.has(snap.id)) {
-        const snapDir = path.join(this.snapshotsDir, snap.id);
+        const snapDir = this.resolveSafeSnapshotDir(snap.id);
+        if (!snapDir) continue;
         try {
           fs.rmSync(snapDir, { recursive: true, force: true });
         } catch {}

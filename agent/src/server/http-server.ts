@@ -123,7 +123,7 @@ export interface HttpServerOptions {
 
 export class AgentHttpServer {
   private fastify: FastifyInstance;
-  private static readonly CLOUD_DOMAIN_REGEX = /^([a-z0-9-]+\.)*(onrender\.com|fly\.dev|zeabur\.app|northflank\.app)$/i;
+  private static readonly CLOUD_DOMAIN_REGEX = /^([a-z0-9-]+\.)*(onrender\.com|fly\.dev|zeabur\.app|northflank\.app|run\.app)$/i;
   private loginAttempts = new Map<string, { count: number; resetAt: number }>();
   private config: AgentConfig;
   private docManager: DocManager;
@@ -168,13 +168,13 @@ export class AgentHttpServer {
       this.fastify.register(fastifyStatic, {
         root: this.webDistPath,
         prefix: '/',
-        setHeaders: (res, pathName) => {
+        setHeaders: (reply, pathName) => {
           if (pathName.endsWith('.html') || pathName === '/' || pathName === '') {
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-            res.setHeader('Pragma', 'no-cache');
-            res.setHeader('Expires', '0');
+            reply.header('Cache-Control', 'no-cache, no-store, must-revalidate');
+            reply.header('Pragma', 'no-cache');
+            reply.header('Expires', '0');
           } else if (pathName.startsWith('/assets/')) {
-            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            reply.header('Cache-Control', 'public, max-age=31536000, immutable');
           }
         }
       });
@@ -211,10 +211,11 @@ export class AgentHttpServer {
     // Global security headers on all responses
     this.fastify.addHook('onSend', async (req, reply) => {
       reply.header('Referrer-Policy', 'no-referrer');
+      if (!reply.hasHeader('X-Content-Type-Options')) {
+        reply.header('X-Content-Type-Options', 'nosniff');
+      }
       if (req.url.startsWith('/api/attachments/')) {
         reply.header('X-Frame-Options', 'SAMEORIGIN');
-      } else {
-        reply.header('X-Frame-Options', 'DENY');
       }
       if (!reply.hasHeader('Content-Security-Policy')) {
         reply.header(
@@ -271,20 +272,24 @@ export class AgentHttpServer {
         });
       }
 
-      // Check query parameter for magic link password ?pwd=... or ?key=...
+      // Check query parameter for magic link password ?pwd=... or ?key=... (constant-time comparison)
       const configuredPassword = process.env.DOKS_PASSWORD || process.env.TEAM_PASSWORD || '';
       const queryPwd = (req.query as any)?.pwd || (req.query as any)?.key;
-      if (configuredPassword && queryPwd && typeof queryPwd === 'string' && queryPwd === configuredPassword) {
-        reply.setCookie('doks_session', this.sessionToken, {
-          path: '/',
-          httpOnly: false,
-          sameSite: 'lax'
-        });
-        reply.setCookie('doks_peer', this.peerSessionToken, {
-          path: '/',
-          httpOnly: false,
-          sameSite: 'lax'
-        });
+      if (configuredPassword && queryPwd && typeof queryPwd === 'string') {
+        const hashQuery = crypto.createHash('sha256').update(queryPwd, 'utf8').digest();
+        const hashExpected = crypto.createHash('sha256').update(configuredPassword, 'utf8').digest();
+        if (crypto.timingSafeEqual(hashQuery, hashExpected)) {
+          reply.setCookie('doks_session', this.sessionToken, {
+            path: '/',
+            httpOnly: false,
+            sameSite: 'lax'
+          });
+          reply.setCookie('doks_peer', this.peerSessionToken, {
+            path: '/',
+            httpOnly: false,
+            sameSite: 'lax'
+          });
+        }
       }
 
       // Check route authentication
@@ -339,7 +344,13 @@ export class AgentHttpServer {
       }
 
       const isWs = urlPath === '/ws' || urlPath.startsWith('/ws');
-      if (isApiOrWs && !isAttachmentGet && !isPublicBootstrapRoute && !isWs) {
+      if (isWs) {
+        const isAllowedWs = this.isValidSession(req) || isViewer || (!configuredPassword && isLoopback);
+        if (!isAllowedWs) {
+          reply.code(401).send({ error: 'Unauthorized: Valid session or bridge token required for WebSocket' });
+          return;
+        }
+      } else if (isApiOrWs && !isAttachmentGet && !isPublicBootstrapRoute) {
         const isBridgeViewerAllowed =
           isViewer &&
           req.method === 'GET' &&
@@ -675,8 +686,11 @@ export class AgentHttpServer {
       };
     });
 
-    // POST /api/network/toggle: Master switch for P2P synchronization
-    this.fastify.post('/api/network/toggle', async (req) => {
+    // POST /api/network/toggle: Master switch for P2P synchronization (host only)
+    this.fastify.post('/api/network/toggle', async (req, reply) => {
+      if (!this.isHostSession(req)) {
+        return reply.code(403).send({ error: 'Forbidden: Network controls require host privileges' });
+      }
       const body = req.body as { enabled?: boolean } | undefined;
       if (typeof body?.enabled === 'boolean') {
         this.p2pMeshEnabled = body.enabled;
@@ -771,17 +785,30 @@ export class AgentHttpServer {
     });
 
     // API: Update member profile (B10)
+    const parseJsonBodySafe = (raw: unknown): Record<string, any> | null => {
+      if (Buffer.isBuffer(raw)) {
+        try {
+          return JSON.parse(raw.toString('utf8'));
+        } catch {
+          return null;
+        }
+      }
+      return (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
+    };
+
     this.fastify.patch('/api/profile', async (req, reply) => {
       if (!this.isHostSession(req) && !this.isLoopbackRequest(req)) {
         return reply.code(403).send({ error: 'Forbidden: Only host can modify server profile' });
       }
-      const raw = req.body;
-      const body = (Buffer.isBuffer(raw) ? JSON.parse(raw.toString('utf8')) : (raw || {})) as { memberName?: string; memberColor?: string };
-      if (body.memberName) {
+      const body = parseJsonBodySafe(req.body) as { memberName?: string; memberColor?: string } | null;
+      if (!body) {
+        return reply.code(400).send({ error: 'Invalid JSON payload' });
+      }
+      if (typeof body.memberName === 'string' && body.memberName.trim()) {
         this.config.memberName = body.memberName.trim().slice(0, 32);
       }
-      if (body.memberColor) {
-        this.config.memberColor = body.memberColor.trim();
+      if (typeof body.memberColor === 'string' && body.memberColor.trim()) {
+        this.config.memberColor = body.memberColor.trim().slice(0, 32);
       }
       saveConfig(this.config);
       return {
@@ -795,13 +822,15 @@ export class AgentHttpServer {
       if (!this.isHostSession(req) && !this.isLoopbackRequest(req)) {
         return reply.code(403).send({ error: 'Forbidden: Only host can modify server profile' });
       }
-      const raw = req.body;
-      const body = (Buffer.isBuffer(raw) ? JSON.parse(raw.toString('utf8')) : (raw || {})) as { memberName?: string; memberColor?: string };
-      if (body.memberName) {
+      const body = parseJsonBodySafe(req.body) as { memberName?: string; memberColor?: string } | null;
+      if (!body) {
+        return reply.code(400).send({ error: 'Invalid JSON payload' });
+      }
+      if (typeof body.memberName === 'string' && body.memberName.trim()) {
         this.config.memberName = body.memberName.trim().slice(0, 32);
       }
-      if (body.memberColor) {
-        this.config.memberColor = body.memberColor.trim();
+      if (typeof body.memberColor === 'string' && body.memberColor.trim()) {
+        this.config.memberColor = body.memberColor.trim().slice(0, 32);
       }
       saveConfig(this.config);
       return {
@@ -836,8 +865,11 @@ export class AgentHttpServer {
       };
     });
 
-    // API: Remove peer
+    // API: Remove peer (host only)
     this.fastify.delete('/api/peers', async (req, reply) => {
+      if (!this.isHostSession(req)) {
+        return reply.code(403).send({ error: 'Forbidden: Removing peers requires host privileges' });
+      }
       const body = req.body as { address?: string };
       if (!body?.address) {
         return reply.code(400).send({ error: 'address is required' });
@@ -931,8 +963,7 @@ export class AgentHttpServer {
       if (scope === 'solo' && !this.isHostSession(req)) {
         return reply.code(403).send({ error: 'Forbidden: Solo workspace is private to host' });
       }
-      const isSuperUser = (req.headers['x-doks-superuser'] as string) === 'true';
-      if (!isSuperUser && (id === 'team-main' || id === 'solo-main')) {
+      if (id === 'team-main' || id === 'solo-main') {
         return reply.code(403).send({ error: 'Forbidden: Cannot delete canonical main board' });
       }
       const indexDoc = this.docManager.getOrCreateDoc(getScopedIndexDocName(scope));
@@ -942,26 +973,23 @@ export class AgentHttpServer {
         return reply.code(404).send({ error: 'Board not found' });
       }
 
-      // In team scope: check superuser bypass or verified creator account
+      // In team scope: enforce strict creator ownership (never trust client-supplied superuser headers)
       if (scope === 'team') {
-        const isSuperUser = (req.headers['x-doks-superuser'] as string) === 'true';
-        if (!isSuperUser) {
-          const reqAccountId = (req.headers['x-doks-account-id'] as string) || (req.headers['x-doks-member-id'] as string) || '';
+        const reqAccountId = (req.headers['x-doks-account-id'] as string) || (req.headers['x-doks-member-id'] as string) || '';
 
-          // If the board has no registered creator (legacy or system board), reject deletion
-          if (!existing.creatorId) {
-            return reply.code(403).send({
-              error: 'Forbidden: Unassigned legacy team board cannot be deleted by participants'
-            });
-          }
+        // If the board has no registered creator (legacy or system board), reject deletion
+        if (!existing.creatorId) {
+          return reply.code(403).send({
+            error: 'Forbidden: Unassigned legacy team board cannot be deleted by participants'
+          });
+        }
 
-          const isCreator = reqAccountId && existing.creatorId === reqAccountId;
-          if (!isCreator) {
-            const creator = existing.creatorName || 'the creator';
-            return reply.code(403).send({
-              error: `Forbidden: Only the board creator (@${creator}) can delete this board`
-            });
-          }
+        const isCreator = reqAccountId && existing.creatorId === reqAccountId;
+        if (!isCreator) {
+          const creator = existing.creatorName || 'the creator';
+          return reply.code(403).send({
+            error: `Forbidden: Only the board creator (@${creator}) can delete this board`
+          });
         }
       }
 
@@ -1091,10 +1119,10 @@ export class AgentHttpServer {
 
     // API: Cross-scope bridge transfer (Promote to Team / Fork to Solo)
     this.fastify.post('/api/bridge/transfer', async (req, reply) => {
-      if (!this.isHostSession(req) && !this.isLoopbackRequest(req) && !this.isValidSession(req)) {
+      if (!this.isValidSession(req)) {
         return reply.code(403).send({
           success: false,
-          error: 'Forbidden: Cross-scope bridge transfer requires host or member privileges'
+          error: 'Forbidden: Cross-scope bridge transfer requires valid session'
         });
       }
       const body = req.body as any;
@@ -1102,6 +1130,13 @@ export class AgentHttpServer {
         return reply.code(400).send({
           success: false,
           error: 'Missing required fields: fromScope, toScope, boardId, targetBoardId, nodeIds'
+        });
+      }
+      // Any transfer touching the private solo workspace strictly requires host privileges
+      if ((body.fromScope === 'solo' || body.toScope === 'solo') && !this.isHostSession(req)) {
+        return reply.code(403).send({
+          success: false,
+          error: 'Forbidden: Solo workspace transfers require host privileges'
         });
       }
 
@@ -1161,6 +1196,10 @@ export class AgentHttpServer {
       if (!this.attachmentManager) {
         return reply.code(500).send({ error: 'Attachment manager not available' });
       }
+      const scope = ((req.query as any)?.scope === 'solo' ? 'solo' : 'team') as WorkspaceScope;
+      if (scope === 'solo' && !this.isHostSession(req)) {
+        return reply.code(403).send({ error: 'Forbidden: Solo workspace is private to host' });
+      }
 
       let buffer: Buffer;
       let originalName = 'attachment.bin';
@@ -1190,7 +1229,6 @@ export class AgentHttpServer {
       const info = this.attachmentManager.saveAttachment(buffer, originalName);
 
       try {
-        const scope = ((req.query as any)?.scope === 'solo' ? 'solo' : 'team') as WorkspaceScope;
         const indexDoc = this.docManager.getOrCreateDoc(getScopedIndexDocName(scope));
         const { attachments } = getIndexMaps(indexDoc);
         attachments.set(info.hash, {
@@ -1230,6 +1268,20 @@ export class AgentHttpServer {
       if (!HASH_REGEX.test(hash)) {
         return reply.code(400).send({ error: 'Invalid attachment hash format' });
       }
+
+      // Enforce strict solo isolation on attachment extracted content
+      if (!this.isHostSession(req)) {
+        const soloIndex = this.docManager.getDoc(getScopedIndexDocName('solo'));
+        const teamIndex = this.docManager.getDoc(getScopedIndexDocName('team'));
+        const isSolo = soloIndex ? getIndexMaps(soloIndex).attachments.has(hash) : false;
+        const isTeam = teamIndex ? getIndexMaps(teamIndex).attachments.has(hash) : false;
+        const isViewer = this.isViewerSession(req);
+        const allowSolo = isViewer && this.bridgeService.isSoloAllowed();
+        if (isSolo && !isTeam && !allowSolo) {
+          return reply.code(403).send({ error: 'Forbidden: Solo attachment content is private to host' });
+        }
+      }
+
       const att = this.attachmentManager.getAttachment(hash);
       if (!att) {
         return reply.code(404).send({ error: 'Attachment not found' });
@@ -1284,16 +1336,20 @@ export class AgentHttpServer {
         return reply.code(400).send({ error: 'Invalid attachment hash format' });
       }
 
-      // Check solo attachment unauthorized leak
-      if (!this.isValidSession(req)) {
-        const soloIndex = this.docManager.getDoc(getScopedIndexDocName('solo'));
-        const teamIndex = this.docManager.getDoc(getScopedIndexDocName('team'));
-        const isSolo = soloIndex ? getIndexMaps(soloIndex).attachments.has(hash) : false;
-        const isTeam = teamIndex ? getIndexMaps(teamIndex).attachments.has(hash) : false;
+      // Check solo attachment unauthorized leak (requires host session; peer sessions must NOT access solo-only files)
+      const soloIndex = this.docManager.getDoc(getScopedIndexDocName('solo'));
+      const teamIndex = this.docManager.getDoc(getScopedIndexDocName('team'));
+      const isSoloOnly =
+        (soloIndex ? getIndexMaps(soloIndex).attachments.has(hash) : false) &&
+        !(teamIndex ? getIndexMaps(teamIndex).attachments.has(hash) : false);
+      if (isSoloOnly && !this.isHostSession(req)) {
         const isViewer = this.isViewerSession(req);
         const allowSolo = isViewer && this.bridgeService.isSoloAllowed();
-        if (isSolo && !isTeam && !allowSolo) {
-          return reply.code(401).send({ error: 'Unauthorized: Solo attachment requires session authentication' });
+        if (!allowSolo) {
+          if (this.isValidSession(req)) {
+            return reply.code(403).send({ error: 'Forbidden: Solo attachment is private to host' });
+          }
+          return reply.code(401).send({ error: 'Unauthorized: Solo attachment requires host authentication' });
         }
       }
 
@@ -1348,9 +1404,13 @@ export class AgentHttpServer {
         }
       }
 
-      // CORS & Security headers for attachments
-      reply.header('Access-Control-Allow-Origin', '*');
-      reply.header('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      // Scoped CORS & Security headers for attachments (avoid wildcard CORS on private attachments)
+      const reqOrigin = req.headers.origin;
+      if (reqOrigin && !isSoloOnly) {
+        reply.header('Access-Control-Allow-Origin', reqOrigin);
+        reply.header('Vary', 'Origin');
+        reply.header('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      }
       reply.header('X-Content-Type-Options', 'nosniff');
       if (att.mimeType === 'application/pdf') {
         reply.header('Content-Security-Policy', "default-src 'self' blob: data:; frame-src 'self' blob: data:; object-src 'self' blob: data:; style-src 'self' 'unsafe-inline';");
@@ -1555,31 +1615,35 @@ export class AgentHttpServer {
           const { nodes, edges } = getBoardMaps(boardDoc);
           if (Array.isArray(canvasData.nodes)) {
             for (const n of canvasData.nodes) {
+              if (!n || typeof n !== 'object') continue;
+              const nodeId = typeof n.id === 'string' && n.id.trim() ? n.id : crypto.randomUUID();
               const nodeMap = new Y.Map();
-              nodeMap.set('id', n.id);
-              nodeMap.set('type', n.type || 'text');
-              nodeMap.set('x', n.x ?? 0);
-              nodeMap.set('y', n.y ?? 0);
-              nodeMap.set('w', n.width ?? 200);
-              nodeMap.set('h', n.height ?? 120);
-              nodeMap.set('text', new Y.Text(n.text || ''));
-              nodeMap.set('color', n.color || '1');
-              nodeMap.set('author', n.author || this.config.memberName);
+              nodeMap.set('id', nodeId);
+              nodeMap.set('type', typeof n.type === 'string' ? n.type : 'text');
+              nodeMap.set('x', typeof n.x === 'number' && Number.isFinite(n.x) ? n.x : 0);
+              nodeMap.set('y', typeof n.y === 'number' && Number.isFinite(n.y) ? n.y : 0);
+              nodeMap.set('w', typeof n.width === 'number' && Number.isFinite(n.width) ? n.width : 200);
+              nodeMap.set('h', typeof n.height === 'number' && Number.isFinite(n.height) ? n.height : 120);
+              nodeMap.set('text', new Y.Text(typeof n.text === 'string' ? n.text : ''));
+              nodeMap.set('color', typeof n.color === 'string' ? n.color : '1');
+              nodeMap.set('author', typeof n.author === 'string' ? n.author : this.config.memberName);
               nodeMap.set('done', Boolean(n.done));
               nodeMap.set('z', 1);
               nodeMap.set('deleted', false);
-              nodes.set(n.id, nodeMap);
+              nodes.set(nodeId, nodeMap);
             }
           }
           if (Array.isArray(canvasData.edges)) {
             for (const e of canvasData.edges) {
-              edges.set(e.id, {
-                id: e.id,
+              if (!e || typeof e !== 'object' || typeof e.fromNode !== 'string' || typeof e.toNode !== 'string') continue;
+              const edgeId = typeof e.id === 'string' && e.id.trim() ? e.id : crypto.randomUUID();
+              edges.set(edgeId, {
+                id: edgeId,
                 from: e.fromNode,
                 to: e.toNode,
                 fromSide: e.fromSide,
                 toSide: e.toSide,
-                label: e.label,
+                label: typeof e.label === 'string' ? e.label : undefined,
                 deleted: false
               });
             }
@@ -1720,9 +1784,16 @@ export class AgentHttpServer {
 
     this.fastify.post('/api/export/ai', async (req, reply) => {
       const rawBody = req.body;
-      const body: AiExportOptions = Buffer.isBuffer(rawBody)
-        ? JSON.parse(rawBody.toString('utf8'))
-        : ((rawBody || {}) as AiExportOptions);
+      let body: AiExportOptions;
+      if (Buffer.isBuffer(rawBody)) {
+        try {
+          body = JSON.parse(rawBody.toString('utf8'));
+        } catch {
+          return reply.code(400).send({ error: 'Invalid JSON payload' });
+        }
+      } else {
+        body = (rawBody || {}) as AiExportOptions;
+      }
       if (!body?.boardId) {
         return reply.code(400).send({ error: 'boardId is required' });
       }

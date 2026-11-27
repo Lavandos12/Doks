@@ -323,30 +323,37 @@ export function extractTextFromDocxBuffer(buf: Buffer): string {
 
     if (eocdOffset !== -1) {
       const cdOffset = buf.readUInt32LE(eocdOffset + 16);
-      const cdEntries = buf.readUInt16LE(eocdOffset + 10);
+      const cdEntries = Math.min(buf.readUInt16LE(eocdOffset + 10), 2048);
       let ptr = cdOffset;
 
-      for (let e = 0; e < cdEntries && ptr + 46 <= buf.length; e++) {
-        if (buf.readUInt32LE(ptr) !== 0x02014b50) break;
-        const method = buf.readUInt16LE(ptr + 10);
-        const compSize = buf.readUInt32LE(ptr + 20);
-        const nameLen = buf.readUInt16LE(ptr + 28);
-        const extraLen = buf.readUInt16LE(ptr + 30);
-        const commentLen = buf.readUInt16LE(ptr + 32);
-        const localHeaderOffset = buf.readUInt32LE(ptr + 42);
-        const name = buf.toString('utf8', ptr + 46, ptr + 46 + nameLen);
+      if (cdOffset < buf.length) {
+        for (let e = 0; e < cdEntries && ptr + 46 <= buf.length; e++) {
+          if (buf.readUInt32LE(ptr) !== 0x02014b50) break;
+          const method = buf.readUInt16LE(ptr + 10);
+          const compSize = buf.readUInt32LE(ptr + 20);
+          const nameLen = buf.readUInt16LE(ptr + 28);
+          const extraLen = buf.readUInt16LE(ptr + 30);
+          const commentLen = buf.readUInt16LE(ptr + 32);
+          const localHeaderOffset = buf.readUInt32LE(ptr + 42);
+          if (ptr + 46 + nameLen > buf.length) break;
+          const name = buf.toString('utf8', ptr + 46, ptr + 46 + nameLen);
 
-        if (name === 'word/document.xml' && localHeaderOffset + 30 <= buf.length) {
-          const lNameLen = buf.readUInt16LE(localHeaderOffset + 26);
-          const lExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
-          const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
-          const slice = buf.subarray(dataStart, dataStart + compSize);
-          const xmlBuf =
-            method === 8 ? zlib.inflateRawSync(slice, { maxOutputLength: 20 * 1024 * 1024 }) : slice;
-          return cleanWordXmlToMarkdown(xmlBuf.toString('utf8'));
+          if (name === 'word/document.xml' && localHeaderOffset + 30 <= buf.length) {
+            const lNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+            const lExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+            const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
+            if (dataStart >= 0 && dataStart + compSize <= buf.length) {
+              const slice = buf.subarray(dataStart, dataStart + compSize);
+              const xmlBuf =
+                method === 8 ? zlib.inflateRawSync(slice, { maxOutputLength: 20 * 1024 * 1024 }) : slice;
+              return cleanWordXmlToMarkdown(xmlBuf.toString('utf8'));
+            }
+          }
+
+          const nextPtr = ptr + 46 + nameLen + extraLen + commentLen;
+          if (nextPtr <= ptr) break;
+          ptr = nextPtr;
         }
-
-        ptr += 46 + nameLen + extraLen + commentLen;
       }
     }
 
@@ -359,10 +366,12 @@ export function extractTextFromDocxBuffer(buf: Buffer): string {
       const nameLen = buf.readUInt16LE(headerOffset + 26);
       const extraLen = buf.readUInt16LE(headerOffset + 28);
       const dataStart = headerOffset + 30 + nameLen + extraLen;
-      const rawSlice = buf.subarray(dataStart);
-      const xmlBuf =
-        method === 8 ? zlib.inflateRawSync(rawSlice, { maxOutputLength: 20 * 1024 * 1024 }) : rawSlice;
-      return cleanWordXmlToMarkdown(xmlBuf.toString('utf8'));
+      if (dataStart >= 0 && dataStart <= buf.length) {
+        const rawSlice = buf.subarray(dataStart);
+        const xmlBuf =
+          method === 8 ? zlib.inflateRawSync(rawSlice, { maxOutputLength: 20 * 1024 * 1024 }) : rawSlice;
+        return cleanWordXmlToMarkdown(xmlBuf.toString('utf8'));
+      }
     }
   } catch {}
 

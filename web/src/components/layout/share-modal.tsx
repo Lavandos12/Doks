@@ -25,6 +25,19 @@ export function ShareModal({ isOpen, onClose, initialTab = 'share' }: ShareModal
     }
   }, [initialTab]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   const effectiveBoardId = currentBoardId || 'default';
@@ -67,6 +80,9 @@ export function ShareModal({ isOpen, onClose, initialTab = 'share' }: ShareModal
     <div
       class="modal-backdrop doks-modal-backdrop"
       onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('share.modalTitle')}
       style={{
         position: 'fixed',
         inset: 0,
@@ -213,7 +229,9 @@ export function ShareModal({ isOpen, onClose, initialTab = 'share' }: ShareModal
                       padding: '8px 14px',
                       fontSize: '12px',
                       fontWeight: 600,
-                      borderRadius: '10px'
+                      borderRadius: '10px',
+                      whiteSpace: 'nowrap',
+                      flexShrink: 0
                     }}
                   >
                     <Icon name={copied ? 'check' : 'copy'} size={14} />
@@ -240,35 +258,39 @@ export function ShareModal({ isOpen, onClose, initialTab = 'share' }: ShareModal
 
           {/* TAB 2: Phone QR */}
           {activeTab === 'phone' && (
-            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', gap: '14px', padding: '8px 0' }}>
+            <div class="share-phone-qr-layout" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', gap: '14px', padding: '8px 0' }}>
               <div
+                class="share-phone-qr-box"
                 style={{
                   padding: '14px',
                   background: '#ffffff',
                   borderRadius: '14px',
                   boxShadow: '0 10px 25px -5px rgba(0, 0, 0, 0.5)',
-                  display: 'inline-flex'
+                  display: 'inline-flex',
+                  flexShrink: 0
                 }}
               >
                 {qrSvg && (
-                  <svg viewBox={`0 0 ${qrSvg.size} ${qrSvg.size}`} style={{ width: '180px', height: '180px' }}>
+                  <svg class="share-phone-qr-svg" viewBox={`0 0 ${qrSvg.size} ${qrSvg.size}`} style={{ width: '180px', height: '180px' }}>
                     <path d={qrSvg.path} fill="#000000" />
                   </svg>
                 )}
               </div>
 
-              <div style={{ fontSize: '12px', fontFamily: 'monospace', color: '#a78bfa', wordBreak: 'break-all', maxWidth: '420px' }}>
-                {phoneShareLink}
-              </div>
+              <div class="share-phone-qr-info" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
+                <div style={{ fontSize: '12px', fontFamily: 'monospace', color: '#a78bfa', wordBreak: 'break-all', maxWidth: '420px' }}>
+                  {phoneShareLink}
+                </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: '#34d399', fontWeight: 500 }}>
-                <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: '#10b981', display: 'inline-block' }} />
-                <span>Instant Connect · Real-Time Collaboration</span>
-              </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: '#34d399', fontWeight: 500 }}>
+                  <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: '#10b981', display: 'inline-block' }} />
+                  <span>Instant Connect · Real-Time Collaboration</span>
+                </div>
 
-              <p style={{ margin: 0, fontSize: '12px', color: '#94a3b8', maxWidth: '380px', lineHeight: '1.5' }}>
-                Scan with your phone or tablet camera to open and edit this board instantly.
-              </p>
+                <p style={{ margin: 0, fontSize: '12px', color: '#94a3b8', maxWidth: '380px', lineHeight: '1.5' }}>
+                  Scan with your phone or tablet camera to open and edit this board instantly.
+                </p>
+              </div>
             </div>
           )}
         </div>

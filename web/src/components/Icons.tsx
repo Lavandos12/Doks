@@ -33,6 +33,7 @@ export type IconName =
   | 'wifi'
   | 'wifi-off'
   | 'smartphone'
+  | 'rotate-landscape'
   | 'monitor'
   | 'network'
   | 'refresh'
@@ -844,6 +845,14 @@ export function Icon({
           <>
             <rect x="5" y="2" width="14" height="20" rx="2" ry="2" />
             <line x1="12" y1="18" x2="12.01" y2="18" />
+          </>
+        );
+      case 'rotate-landscape':
+        return (
+          <>
+            <rect x="2" y="6" width="20" height="12" rx="2" ry="2" />
+            <line x1="18" y1="12" x2="18.01" y2="12" />
+            <path d="M9 3h5l-1.5-1.5" />
           </>
         );
       case 'monitor':

@@ -111,18 +111,6 @@ export function initAppState(): void {
   }
 }
 
-if (typeof window !== 'undefined') {
-  agentStatus.subscribe((st) => {
-    if (st?.agentId) sanitizeContaminatedStorage(st.agentId);
-    if (userDismissedViewer) return;
-    if (st?.viewerMode || initialViewer) {
-      const allowSolo = Boolean(st?.allowSolo);
-      setViewerMode(true, allowSolo);
-    }
-  });
-  initAppState();
-}
-
 export const isSidebarCollapsed = signal<boolean>(false);
 export function toggleSidebar(): void {
   isSidebarCollapsed.value = !isSidebarCollapsed.value;
@@ -256,6 +244,21 @@ export function subscribeSoloIfHost(): void {
     yjsClient.registerDoc(getScopedIndexDocName('solo'), soloIndexDoc);
     yjsClient.subscribeDoc(getScopedIndexDocName('solo'));
   }
+}
+
+if (typeof window !== 'undefined') {
+  agentStatus.subscribe((st) => {
+    if (st?.agentId) sanitizeContaminatedStorage(st.agentId);
+    if (st?.isHost || st?.allowSolo) {
+      subscribeSoloIfHost();
+    }
+    if (userDismissedViewer) return;
+    if (st?.viewerMode || initialViewer) {
+      const allowSolo = Boolean(st?.allowSolo);
+      setViewerMode(true, allowSolo);
+    }
+  });
+  initAppState();
 }
 
 export function ensureInitialBoard(): void {

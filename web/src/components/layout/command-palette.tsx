@@ -33,6 +33,16 @@ interface PaletteItem {
   action: () => void;
 }
 
+function triggerFileDownload(url: string): void {
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = '';
+  link.rel = 'noopener noreferrer';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
 export function CommandPalette() {
   const isOpen = isCommandPaletteOpen.value || isQuickSwitcherOpen.value;
   const isQuickSwitch = isQuickSwitcherOpen.value;
@@ -202,7 +212,7 @@ export function CommandPalette() {
         subtitle: 'Complete notes & boards archive',
         icon: 'download',
         action: () => {
-          window.open('/api/export/vault', '_blank');
+          triggerFileDownload('/api/export/vault');
           close();
         }
       },
@@ -238,7 +248,7 @@ export function CommandPalette() {
             subtitle: 'Download markdown file',
             icon: 'file-text',
             action: () => {
-              window.open(`/api/export/note/${activeTab.id}?scope=${encodeURIComponent(currentScope.value)}`, '_blank');
+              triggerFileDownload(`/api/export/note/${encodeURIComponent(activeTab.id)}?scope=${encodeURIComponent(currentScope.value)}`);
               close();
             }
           });
@@ -250,7 +260,7 @@ export function CommandPalette() {
             subtitle: 'Download JSON Canvas',
             icon: 'layout',
             action: () => {
-              window.open(`/api/export/board/${activeTab.id}?scope=${encodeURIComponent(currentScope.value)}`, '_blank');
+              triggerFileDownload(`/api/export/board/${encodeURIComponent(activeTab.id)}?scope=${encodeURIComponent(currentScope.value)}`);
               close();
             }
           });

@@ -13,14 +13,17 @@ export {
 } from './transport.js';
 
 export const isSafeUrl = (url: string): boolean => {
-  if (!url) return false;
-  const trimmed = url.trim().toLowerCase();
-  // Strictly allow http, https, mailto, relative /api/ attachments, or anchors
+  if (!url || typeof url !== 'string') return false;
+  // Strip ASCII control chars that browsers ignore in URL schemes
+  const cleaned = url.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  if (!cleaned) return false;
+  const lower = cleaned.toLowerCase();
+  // Strictly allow http, https, mailto, single-slash relative paths (not protocol-relative //), or anchors
   return (
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('mailto:') ||
-    trimmed.startsWith('/') ||
-    trimmed.startsWith('#')
+    lower.startsWith('https://') ||
+    lower.startsWith('http://') ||
+    lower.startsWith('mailto:') ||
+    (lower.startsWith('/') && !lower.startsWith('//')) ||
+    lower.startsWith('#')
   );
 };

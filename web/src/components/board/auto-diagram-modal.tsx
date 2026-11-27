@@ -1,5 +1,5 @@
 import { h } from 'preact';
-import { useState } from 'preact/hooks';
+import { useState, useEffect } from 'preact/hooks';
 import { Icon } from '../../ui/icons.js';
 import { t } from '../../i18n/index.js';
 import {
@@ -24,11 +24,24 @@ export function AutoDiagramModal({
   defaultOriginX = 200,
   defaultOriginY = 200
 }: AutoDiagramModalProps) {
-  if (!isOpen) return null;
-
   const [selectedPreset, setSelectedPreset] = useState<string>('mindmap_product');
   const [inputText, setInputText] = useState<string>(DIAGRAM_PRESETS.mindmap_product.content);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
 
   const handlePresetChange = (presetKey: string) => {
     setSelectedPreset(presetKey);
@@ -52,7 +65,7 @@ export function AutoDiagramModal({
   };
 
   return (
-    <div class="modal-overlay doks-modal-backdrop auto-diagram-modal-overlay" onClick={onClose} role="dialog">
+    <div class="modal-overlay doks-modal-backdrop auto-diagram-modal-overlay" onClick={onClose} role="dialog" aria-modal="true" aria-label={t('autoDiagram.title')}>
       <div class="modal-card doks-modal-dialog auto-diagram-modal liquid-glass-surface" onClick={(e) => e.stopPropagation()}>
         {/* Header */}
         <div class="modal-header">
