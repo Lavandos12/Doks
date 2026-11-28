@@ -192,6 +192,7 @@ export const en = {
   'lines.bezier': 'Smooth Bezier',
   'lines.step': 'Orthogonal 90°',
   'lines.straight': 'Straight Line',
+  'dock.line_color': 'Arrow color',
 
   // Align
   'align.left': 'Left',
@@ -204,6 +205,8 @@ export const en = {
   // Context Menu
   'context.sticky_here': 'Create sticky note here',
   'context.create_note': 'Create note',
+  'context.copy': 'Copy',
+  'context.cut': 'Cut',
   'context.paste': 'Paste from clipboard',
   'context.select_all': 'Select all',
   'context.ai_export': 'Export for AI',
@@ -241,6 +244,8 @@ export const en = {
   'toast.svg_exported': 'SVG exported',
   'toast.empty_board': 'No objects on board to export',
   'toast.copied': 'Copied',
+  'toast.cut': 'Cut',
+  'toast.pasted': 'Pasted',
   'toast.note_created': 'Note created',
   'toast.synced_p2p': 'Synced via P2P mesh',
   'toast.synced_local': 'All changes saved locally',

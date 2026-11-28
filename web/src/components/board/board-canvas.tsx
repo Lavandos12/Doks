@@ -50,7 +50,29 @@ import { BoardSettingsModal } from './board-settings-modal.js';
 import { NoteEditor } from '../notes/editor.js';
 import { MarkdownPreview } from '../notes/markdown-preview.js';
 import { api } from '../../api/client.js';
-import { CanvasEdgesLayer, type CanvasEdgeModel } from '../CanvasEdgesLayer.js';
+import { CanvasEdgesLayer, EdgeInspectorBar, EDGE_COLORS, DEFAULT_EDGE_COLOR, type CanvasEdgeModel } from '../CanvasEdgesLayer.js';
+import {
+  DOKS_CLIPBOARD_MIME,
+  buildPastedBatch,
+  collectNodesAndEdgesForCopy,
+  isDoksClipboardTextMarker,
+  isEditableElement,
+  isPointInsideGroupBounds,
+  loadClipboardFromStorage,
+  parseBoardClipboard,
+  saveClipboardToStorage,
+  serializeBoardClipboard,
+  serializeBoardClipboardTextMarker,
+  type BoardClipboardPayload
+} from '../../utils/boardClipboard.js';
+import {
+  computeInverseZoom,
+  computeNodeOverlayLod,
+  normalizeWheelDelta,
+  shouldPromoteTransformLayer,
+  computeResizeSnapThreshold,
+  computePinchAnchor
+} from '../../utils/canvasGraphics.js';
 import { useCanvasDropZone } from '../../hooks/useCanvasDropZone.js';
 import { seedDefaultBoard } from './board-seed.js';
 import { Icon, type IconName } from '../Icons.js';
@@ -801,8 +823,11 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
 
   // Exact cursor canvas coordinates for paste
   const lastMouseCanvasPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const hasMouseMovedOnCanvasRef = useRef<boolean>(false);
   const lastCursorBroadcastRef = useRef<number>(0);
   const lastPasteTimeRef = useRef<number>(0);
+  const lastNativePasteEventRef = useRef<number>(0);
+  const pasteFallbackTimerRef = useRef<number | null>(null);
   const lastInternalCopyTimeRef = useRef<number>(0);
   const pendingConnectFromRef = useRef<{ fromNodeId: string; fromSide?: PortSide } | null>(null);
 
@@ -1042,6 +1067,8 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
   selectedNodeIdsRef.current = selectedNodeIds;
   const rafIdRef = useRef<number | null>(null);
   const rmbDragDistRef = useRef<number>(0);
+  const [isViewportAnimating, setIsViewportAnimating] = useState(false);
+  const viewportAnimatingRef = useRef(false);
 
   const animateToViewport = useCallback(
     (target: Partial<ViewportCoord>, immediate = false) => {
@@ -1064,9 +1091,18 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
           cancelAnimationFrame(rafIdRef.current);
           rafIdRef.current = null;
         }
+        if (viewportAnimatingRef.current) {
+          viewportAnimatingRef.current = false;
+          setIsViewportAnimating(false);
+        }
         viewportRef.current = nextTarget;
         setViewport(nextTarget);
         return;
+      }
+
+      if (!viewportAnimatingRef.current) {
+        viewportAnimatingRef.current = true;
+        setIsViewportAnimating(true);
       }
 
       if (rafIdRef.current !== null) {
@@ -1083,6 +1119,8 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
 
         if (arrived) {
           rafIdRef.current = null;
+          viewportAnimatingRef.current = false;
+          setIsViewportAnimating(false);
           return;
         }
 
@@ -1178,10 +1216,13 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     const bottom = top + (containerSize.height / viewport.zoom) + 2 * marginY;
 
     return nodesList.filter((n) => {
-      if (selectedNodeIds.has(n.id)) return true;
-      return n.x + n.w >= left && n.x <= right && n.y + n.h >= top && n.y <= bottom;
+      if (selectedNodeIds.has(n.id) || editingNodeId === n.id || Boolean(dragState?.initialPositions.has(n.id))) {
+        return true;
+      }
+      const live = nodeLookup.get(n.id) || n;
+      return live.x + live.w >= left && live.x <= right && live.y + live.h >= top && live.y <= bottom;
     });
-  }, [nodesList, viewport, containerSize, selectedNodeIds]);
+  }, [nodesList, nodeLookup, viewport, containerSize, selectedNodeIds, editingNodeId, dragState]);
   const visibleNodesRef = useRef<BoardNodeData[]>(visibleNodes);
   visibleNodesRef.current = visibleNodes;
 
@@ -1322,11 +1363,13 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
 
   const nodesBoxMap = useMemo(() => {
     const map = new Map<string, { id: string; x: number; y: number; width: number; height: number }>();
-    for (const n of visibleNodes) {
-      map.set(n.id, { id: n.id, x: n.x, y: n.y, width: n.w, height: n.h });
+    for (const n of nodeLookup.values()) {
+      if (!n.deleted) {
+        map.set(n.id, { id: n.id, x: n.x, y: n.y, width: n.w, height: n.h });
+      }
     }
     return map;
-  }, [visibleNodes]);
+  }, [nodeLookup]);
 
   const canvasEdges: CanvasEdgeModel[] = useMemo(() => {
     return edgesList.map((e) => ({
@@ -1453,6 +1496,9 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     if (!containerRef.current) return;
     const rect = containerRef.current.getBoundingClientRect();
 
+    const normDeltaX = normalizeWheelDelta(e.deltaX, e.deltaMode);
+    const normDeltaY = normalizeWheelDelta(e.deltaY, e.deltaMode);
+
     // Standard Miro / Figma Navigation:
     // 1. Pinch gesture or Ctrl/Cmd + Wheel = Zoom anchored at cursor
     // 2. Shift + Wheel = Horizontal Pan
@@ -1462,20 +1508,20 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       const mouseY = e.clientY - rect.top;
       const wheelTarget = computeContinuousWheelTarget(
         targetViewportRef.current,
-        e.deltaY,
+        normDeltaY,
         mouseX,
         mouseY
       );
       animateToViewport(wheelTarget, false);
     } else if (e.shiftKey) {
       animateToViewport({
-        x: targetViewportRef.current.x - (e.deltaY || e.deltaX),
+        x: targetViewportRef.current.x - (normDeltaY || normDeltaX),
         y: targetViewportRef.current.y
       }, false);
     } else {
       animateToViewport({
-        x: targetViewportRef.current.x - e.deltaX,
-        y: targetViewportRef.current.y - e.deltaY
+        x: targetViewportRef.current.x - normDeltaX,
+        y: targetViewportRef.current.y - normDeltaY
       }, false);
     }
   };
@@ -1616,13 +1662,15 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       state.lastY = midY;
 
       if (dist > 10) {
+        const rect = containerRef.current?.getBoundingClientRect() || { left: 0, top: 0 };
+        const anchor = computePinchAnchor(midX, midY, rect);
         const scale = dist / state.initialDist;
         const newZoom = Math.min(Math.max(state.initialZoom * scale, 0.05), 4.0);
         const curZoom = targetViewportRef.current.zoom;
         const baseX = targetViewportRef.current.x + panDx;
         const baseY = targetViewportRef.current.y + panDy;
-        const newX = midX - (midX - baseX) * (newZoom / curZoom);
-        const newY = midY - (midY - baseY) * (newZoom / curZoom);
+        const newX = anchor.x - (anchor.x - baseX) * (newZoom / curZoom);
+        const newY = anchor.y - (anchor.y - baseY) * (newZoom / curZoom);
 
         animateToViewport({ x: newX, y: newY, zoom: newZoom }, true);
       }
@@ -1868,6 +1916,12 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
           setIsLanShareOpen(false);
           return;
         }
+        if (contextMenu || quickConnect) {
+          e.preventDefault();
+          setContextMenu(null);
+          setQuickConnect(null);
+          return;
+        }
         if (isBoardsPopoverOpen || isExportMenuOpen || activeFlyout !== 'none') {
           e.preventDefault();
           setIsBoardsPopoverOpen(false);
@@ -1894,15 +1948,39 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         return;
       }
 
-      // Copy (Ctrl+C)
+      // Copy (Ctrl+C): preserve native text copy when user highlighted text inside a card
       if (matchShortcut(e, 'mod+c')) {
+        const selText = typeof window !== 'undefined' ? window.getSelection()?.toString() : '';
+        if (selText && selText.length > 0) return;
+        if (selectedNodeIds.size === 0) return;
         e.preventDefault();
         copySelected();
         return;
       }
 
-      // Paste (Ctrl+V): let native 'paste' ClipboardEvent fire so handleWindowPaste handles images/nodes/text
+      // Cut (Ctrl+X): copy selected board elements then remove them
+      if (matchShortcut(e, 'mod+x')) {
+        const selText = typeof window !== 'undefined' ? window.getSelection()?.toString() : '';
+        if (selText && selText.length > 0) return;
+        if (selectedNodeIds.size === 0) return;
+        e.preventDefault();
+        cutSelected();
+        return;
+      }
+
+      // Paste (Ctrl+V): let native 'paste' fire first (for OS images/external text);
+      // fallback triggers internal paste if browser skips native paste on button/canvas focus.
       if (matchShortcut(e, 'mod+v')) {
+        const pressedAt = Date.now();
+        if (pasteFallbackTimerRef.current !== null) {
+          window.clearTimeout(pasteFallbackTimerRef.current);
+        }
+        pasteFallbackTimerRef.current = window.setTimeout(() => {
+          pasteFallbackTimerRef.current = null;
+          if (lastNativePasteEventRef.current >= pressedAt - 20) return;
+          if (isEditableElement(document.activeElement)) return;
+          pasteClipboardRef.current();
+        }, 55);
         return;
       }
 
@@ -1999,6 +2077,8 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     viewport,
     activeTool,
     activeFlyout,
+    contextMenu,
+    quickConnect,
     isBoardsPopoverOpen,
     isExportMenuOpen,
     confirmConvertModal.isOpen,
@@ -2118,94 +2198,195 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     }, 'user');
   };
 
-  // Copy selected nodes and connected edges
-  const copySelected = () => {
-    const selectedNodes = nodesList.filter((n) => selectedNodeIds.has(n.id) && !n.deleted);
-    if (selectedNodes.length === 0) return;
-    const selectedIds = new Set(selectedNodes.map((n) => n.id));
-    const connectedEdges = edgesList.filter(
-      (e) => !e.deleted && selectedIds.has(e.from) && selectedIds.has(e.to)
-    );
-    globalBoardClipboard.nodes = selectedNodes;
-    globalBoardClipboard.edges = connectedEdges;
-    globalBoardClipboard.copiedAt = Date.now();
+  // Copy selected nodes (including Frame children & connecting edges)
+  const copySelected = (clipboardEvent?: ClipboardEvent, silent = false, explicitIds?: Iterable<string>): number => {
+    const idsToCopy = explicitIds ?? selectedNodeIds;
+    const { nodes: copiedNodes, edges: copiedEdges } = collectNodesAndEdgesForCopy(nodesList, edgesList, idsToCopy);
+    if (copiedNodes.length === 0) return 0;
+
+    const now = Date.now();
+    const token =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `clip-${now}-${Math.random().toString(36).slice(2, 8)}`;
+
+    const payload: BoardClipboardPayload = {
+      version: 1,
+      token,
+      copiedAt: now,
+      sourceBoardId: boardId,
+      sourceScope: effectiveScope,
+      nodes: copiedNodes,
+      edges: copiedEdges
+    };
+
+    globalBoardClipboard.nodes = copiedNodes;
+    globalBoardClipboard.edges = copiedEdges;
+    globalBoardClipboard.copiedAt = now;
     globalBoardClipboard.sourceScope = effectiveScope;
-    lastInternalCopyTimeRef.current = Date.now();
-    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      navigator.clipboard.writeText('__DOKS_INTERNAL_NODES__').catch(() => {});
+    globalBoardClipboard.sourceBoardId = boardId;
+    globalBoardClipboard.token = token;
+    globalBoardClipboard.pasteCount = 0;
+    globalBoardClipboard.osWriteSucceeded = false;
+    lastInternalCopyTimeRef.current = now;
+
+    // Persist to localStorage so copy/paste works across browser tabs and boards
+    saveClipboardToStorage(payload);
+
+    const textMarker = serializeBoardClipboardTextMarker(payload);
+    if (clipboardEvent?.clipboardData) {
+      try {
+        clipboardEvent.clipboardData.setData(DOKS_CLIPBOARD_MIME, serializeBoardClipboard(payload));
+        clipboardEvent.clipboardData.setData('text/plain', textMarker);
+        globalBoardClipboard.osWriteSucceeded = true;
+      } catch {
+        // Fallback to async Clipboard API below
+      }
+    } else if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard
+        .writeText(textMarker)
+        .then(() => {
+          if (globalBoardClipboard.token === token) {
+            globalBoardClipboard.osWriteSucceeded = true;
+          }
+        })
+        .catch(() => {
+          if (globalBoardClipboard.token === token) {
+            globalBoardClipboard.osWriteSucceeded = false;
+          }
+        });
     }
-    showToast(`${t('toast.copied')}: ${selectedNodes.length}`);
+
+    if (!silent) {
+      showToast(`${t('toast.copied')}: ${copiedNodes.length}`);
+    }
+    return copiedNodes.length;
   };
 
-  // Duplicate selected nodes with offset and duplicate connecting edges
-  const duplicateSelected = () => {
-    if (selectedNodeIds.size === 0) return;
-    const toDup = nodesList.filter((n) => selectedNodeIds.has(n.id) && !n.deleted);
-    const selectedIds = new Set(toDup.map((n) => n.id));
-    const connectedEdges = edgesList.filter(
-      (e) => !e.deleted && selectedIds.has(e.from) && selectedIds.has(e.to)
-    );
-
-    const idMap = new Map<string, string>();
-    const newSelected = new Set<string>();
-
-    boardDoc.transact(() => {
-      for (const src of toDup) {
-        const newId = crypto.randomUUID();
-        idMap.set(src.id, newId);
-        const newMap = new Y.Map();
-        yNodes.set(newId, newMap);
-        setNodeProperties(newMap, {
-          ...src,
-          id: newId,
-          x: src.x + 28,
-          y: src.y + 28,
-          locked: false
-        });
-        newSelected.add(newId);
-      }
-
-      for (const edge of connectedEdges) {
-        const fromId = idMap.get(edge.from);
-        const toId = idMap.get(edge.to);
-        if (fromId && toId) {
-          const newEdgeId = crypto.randomUUID();
-          yEdges.set(newEdgeId, {
-            ...edge,
-            id: newEdgeId,
-            from: fromId,
-            to: toId
-          });
+  // Cut selected nodes (copy + delete)
+  const cutSelected = (clipboardEvent?: ClipboardEvent, explicitIds?: Iterable<string>) => {
+    const idsList = explicitIds ? Array.from(explicitIds) : Array.from(selectedNodeIds);
+    const count = copySelected(clipboardEvent, true, idsList);
+    if (count === 0) return;
+    if (explicitIds) {
+      const idSet = new Set(idsList);
+      setNodesList((prev) => prev.filter((n) => !idSet.has(n.id) || n.locked));
+      setEdgesList((prev) =>
+        prev.filter((e) => !idSet.has(e.from) && !idSet.has(e.to) && !idSet.has((e as any).fromNode) && !idSet.has((e as any).toNode))
+      );
+      boardDoc.transact(() => {
+        for (const id of idSet) {
+          const nodeMap = yNodes.get(id);
+          if (nodeMap && !nodeMap.get('locked')) {
+            nodeMap.set('deleted', true);
+            nodeMap.set('deletedAt', Date.now());
+          }
         }
+        yEdges.forEach((edge, edgeId) => {
+          if (edge && !edge.deleted && (idSet.has(edge.from) || idSet.has(edge.to))) {
+            yEdges.set(edgeId, { ...edge, deleted: true, deletedAt: Date.now() });
+          }
+        });
+      }, CANVAS_UNDO_ORIGIN);
+      setSelectedNodeIds(new Set());
+    } else {
+      deleteSelected();
+    }
+    showToast(`${t('toast.cut')}: ${count}`);
+  };
+
+  // Duplicate selected nodes (including Frame children & connecting edges) with clean offset
+  const duplicateSelected = (explicitIds?: Iterable<string>) => {
+    const idsToDup = explicitIds ?? selectedNodeIds;
+    const { nodes: toDup, edges: connectedEdges } = collectNodesAndEdgesForCopy(nodesList, edgesList, idsToDup);
+    if (toDup.length === 0) return;
+
+    const existingMaxZ = nodesList.reduce((acc, n) => (n.type === 'frame' ? acc : Math.max(acc, n.z || 1)), 1);
+    const batch = buildPastedBatch(toDup, connectedEdges, {
+      pasteIndex: 1,
+      anchorToTarget: false,
+      existingMaxZ
+    });
+
+    const newSelected = new Set<string>();
+    boardDoc.transact(() => {
+      for (const node of batch.nodes) {
+        const newMap = new Y.Map();
+        yNodes.set(node.id, newMap);
+        setNodeProperties(newMap, node);
+        newSelected.add(node.id);
+      }
+      for (const edge of batch.edges) {
+        yEdges.set(edge.id, edge);
       }
     }, CANVAS_UNDO_ORIGIN);
 
     setSelectedNodeIds(newSelected);
+    setSelectedEdgeId(null);
   };
 
-  // Paste clipboard items with cursor coordinates or default offset
-  const pasteClipboard = async (targetWorldX?: number, targetWorldY?: number) => {
-    const targetPos = (targetWorldX !== undefined && targetWorldY !== undefined && targetWorldX !== 0 && targetWorldY !== 0)
-      ? { x: targetWorldX, y: targetWorldY }
-      : (lastMouseCanvasPosRef.current && lastMouseCanvasPosRef.current.x !== 0)
-        ? lastMouseCanvasPosRef.current
-        : screenToCanvas(window.innerWidth / 2, window.innerHeight / 2);
+  // Helper to resolve current target canvas coordinates safely (including origin 0,0)
+  const getPasteTargetPos = (targetWorldX?: number, targetWorldY?: number) => {
+    if (targetWorldX !== undefined && targetWorldY !== undefined && Number.isFinite(targetWorldX) && Number.isFinite(targetWorldY)) {
+      return { x: targetWorldX, y: targetWorldY, hasExplicitTarget: true };
+    }
+    if (hasMouseMovedOnCanvasRef.current && Number.isFinite(lastMouseCanvasPosRef.current.x) && Number.isFinite(lastMouseCanvasPosRef.current.y)) {
+      return { x: lastMouseCanvasPosRef.current.x, y: lastMouseCanvasPosRef.current.y, hasExplicitTarget: false };
+    }
+    const center = screenToCanvas(
+      (containerSize.width || window.innerWidth) / 2,
+      (containerSize.height || window.innerHeight) / 2
+    );
+    return { x: center.x, y: center.y, hasExplicitTarget: false };
+  };
 
-    // If internal Doks clipboard has items and was copied recently, prioritize it over stale OS images!
-    const { nodes: clipNodes, edges: clipEdges } = globalBoardClipboard;
-    const isRecentInternalCopy = clipNodes.length > 0 && (Date.now() - globalBoardClipboard.copiedAt < 300000);
+  // Paste clipboard items with smart cursor anchoring, cascading repeat offset, and cross-tab support
+  const pasteClipboard = async (
+    targetWorldX?: number,
+    targetWorldY?: number,
+    options?: { explicitPayload?: BoardClipboardPayload; anchorToTarget?: boolean; skipOsImageCheck?: boolean }
+  ) => {
+    const targetInfo = getPasteTargetPos(targetWorldX, targetWorldY);
 
-    if (!isRecentInternalCopy) {
-      // 1. Check if system clipboard has an image (async Clipboard API)
+    let payload: BoardClipboardPayload | null = options?.explicitPayload || null;
+    if (!payload && globalBoardClipboard.nodes.length > 0) {
+      payload = {
+        version: 1,
+        token: globalBoardClipboard.token || String(globalBoardClipboard.copiedAt),
+        copiedAt: globalBoardClipboard.copiedAt,
+        sourceBoardId: globalBoardClipboard.sourceBoardId,
+        sourceScope: globalBoardClipboard.sourceScope,
+        nodes: globalBoardClipboard.nodes,
+        edges: globalBoardClipboard.edges
+      };
+    }
+    if (!payload) {
+      const stored = loadClipboardFromStorage();
+      if (stored && stored.nodes.length > 0) {
+        payload = stored;
+        globalBoardClipboard.nodes = stored.nodes;
+        globalBoardClipboard.edges = stored.edges;
+        globalBoardClipboard.copiedAt = stored.copiedAt;
+        globalBoardClipboard.sourceBoardId = stored.sourceBoardId;
+        globalBoardClipboard.sourceScope = stored.sourceScope;
+        globalBoardClipboard.token = stored.token;
+        globalBoardClipboard.pasteCount = 0;
+      }
+    }
+
+    const isRecentInternalCopy = Boolean(payload && payload.nodes.length > 0 && Date.now() - payload.copiedAt < 300000);
+
+    if (!options?.skipOsImageCheck && !isRecentInternalCopy) {
+      // Check if system clipboard has an image (async Clipboard API, e.g. via right-click Paste)
       if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.read === 'function') {
         try {
           const items = await navigator.clipboard.read();
           for (const item of items) {
-            const imgType = item.types.find((t) => t.startsWith('image/'));
+            const imgType = item.types.find((mime) => mime.startsWith('image/'));
             if (imgType) {
               const blob = await item.getType(imgType);
               const file = new File([blob], 'screenshot.png', { type: imgType });
-              await handleUploadFileToBoard(file, targetPos.x, targetPos.y);
+              await handleUploadFileToBoard(file, targetInfo.x, targetInfo.y);
               return;
             }
           }
@@ -2215,59 +2396,70 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       }
     }
 
-    // 2. Check internal Doks clipboard (nodes + edges)
-    if (clipNodes.length > 0) {
+    if (payload && payload.nodes.length > 0) {
+      const nextPasteIndex =
+        globalBoardClipboard.token === payload.token ? (globalBoardClipboard.pasteCount || 0) + 1 : 1;
+      globalBoardClipboard.token = payload.token;
+      globalBoardClipboard.pasteCount = nextPasteIndex;
       lastInternalCopyTimeRef.current = Date.now();
-      let offsetX = 28;
-      let offsetY = 28;
 
-      if (targetWorldX !== undefined && targetWorldY !== undefined && targetWorldX !== 0 && targetWorldY !== 0) {
-        const minX = Math.min(...clipNodes.map((n) => n.x));
-        const minY = Math.min(...clipNodes.map((n) => n.y));
-        offsetX = targetWorldX - minX;
-        offsetY = targetWorldY - minY;
-      }
+      const isSameBoard = payload.sourceBoardId === boardId;
+      const cursorOutsideOriginal = !isPointInsideGroupBounds(payload.nodes, targetInfo.x, targetInfo.y);
+      const shouldAnchor =
+        options?.anchorToTarget !== undefined
+          ? options.anchorToTarget
+          : !isSameBoard || targetInfo.hasExplicitTarget || (hasMouseMovedOnCanvasRef.current && cursorOutsideOriginal);
 
-      const idMap = new Map<string, string>();
+      const existingMaxZ = nodesList.reduce((acc, n) => (n.type === 'frame' ? acc : Math.max(acc, n.z || 1)), 1);
+      const batch = buildPastedBatch(payload.nodes, payload.edges, {
+        targetX: targetInfo.x,
+        targetY: targetInfo.y,
+        anchorToTarget: shouldAnchor,
+        pasteIndex: nextPasteIndex,
+        existingMaxZ
+      });
+
       const newSelected = new Set<string>();
-
       boardDoc.transact(() => {
-        for (const src of clipNodes) {
-          const newId = crypto.randomUUID();
-          idMap.set(src.id, newId);
+        for (const node of batch.nodes) {
           const newMap = new Y.Map();
-          yNodes.set(newId, newMap);
-          setNodeProperties(newMap, {
-            ...src,
-            id: newId,
-            x: Math.round(src.x + offsetX),
-            y: Math.round(src.y + offsetY),
-            locked: false
-          });
-          newSelected.add(newId);
+          yNodes.set(node.id, newMap);
+          setNodeProperties(newMap, node);
+          newSelected.add(node.id);
         }
-
-        for (const edge of clipEdges) {
-          const fromId = idMap.get(edge.from);
-          const toId = idMap.get(edge.to);
-          if (fromId && toId) {
-            const newEdgeId = crypto.randomUUID();
-            yEdges.set(newEdgeId, {
-              ...edge,
-              id: newEdgeId,
-              from: fromId,
-              to: toId
-            });
-          }
+        for (const edge of batch.edges) {
+          yEdges.set(edge.id, edge);
         }
       }, CANVAS_UNDO_ORIGIN);
 
       setSelectedNodeIds(newSelected);
       setSelectedEdgeId(null);
+      showToast(`${t('toast.pasted')}: ${batch.nodes.length}`);
       return;
     }
 
-    // Text paste from OS clipboard is handled directly by handleWindowPaste
+    // Fallback for right-click "Paste" when OS clipboard contains plain text
+    if (!options?.skipOsImageCheck && typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+      try {
+        const osText = await navigator.clipboard.readText();
+        const markerInfo = isDoksClipboardTextMarker(osText);
+        if (markerInfo.isMarker) {
+          const stored = loadClipboardFromStorage();
+          if (stored && stored.nodes.length > 0) {
+            await pasteClipboard(targetInfo.x, targetInfo.y, {
+              explicitPayload: stored,
+              anchorToTarget: options?.anchorToTarget ?? true,
+              skipOsImageCheck: true
+            });
+            return;
+          }
+        } else if (osText && osText.trim().length > 0) {
+          createNodeAt('sticky', targetInfo.x - 100, targetInfo.y - 65, activeColor, osText.trim());
+        }
+      } catch {
+        // Ignore clipboard permission errors
+      }
+    }
   };
 
   // Wrap selected nodes into a new Frame container (Ctrl+G)
@@ -2876,7 +3068,20 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     }
   };
 
-  // Listen for dropping note from Notes Drawer or pasting image files from clipboard
+  const copySelectedRef = useRef(copySelected);
+  copySelectedRef.current = copySelected;
+  const cutSelectedRef = useRef(cutSelected);
+  cutSelectedRef.current = cutSelected;
+  const pasteClipboardRef = useRef(pasteClipboard);
+  pasteClipboardRef.current = pasteClipboard;
+  const createNodeAtRef = useRef(createNodeAt);
+  createNodeAtRef.current = createNodeAt;
+  const handleUploadFileToBoardRef = useRef(handleUploadFileToBoard);
+  handleUploadFileToBoardRef.current = handleUploadFileToBoard;
+  const getPasteTargetPosRef = useRef(getPasteTargetPos);
+  getPasteTargetPosRef.current = getPasteTargetPos;
+
+  // Listen for dropping note from Notes Drawer and native copy/cut/paste events
   useEffect(() => {
     const handleDropNoteEvent = (e: any) => {
       const detail = e.detail;
@@ -2886,86 +3091,125 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       showToast(`${t('canvas.note')} "${detail.title || t('canvas.note')}" ${t('canvas.added_to_board') || ''}`);
     };
 
+    const handleWindowCopy = (e: ClipboardEvent) => {
+      if (isViewerMode.value) return;
+      if (isEditableElement(document.activeElement)) return;
+      const selText = typeof window !== 'undefined' ? window.getSelection()?.toString() : '';
+      if (selText && selText.length > 0) return;
+      if (selectedNodeIdsRef.current.size === 0) return;
+      e.preventDefault();
+      copySelectedRef.current(e);
+    };
+
+    const handleWindowCut = (e: ClipboardEvent) => {
+      if (isViewerMode.value) return;
+      if (isEditableElement(document.activeElement)) return;
+      const selText = typeof window !== 'undefined' ? window.getSelection()?.toString() : '';
+      if (selText && selText.length > 0) return;
+      if (selectedNodeIdsRef.current.size === 0) return;
+      e.preventDefault();
+      cutSelectedRef.current(e);
+    };
+
     const handleWindowPaste = async (e: ClipboardEvent) => {
+      if (isViewerMode.value) return;
+      lastNativePasteEventRef.current = Date.now();
+      if (pasteFallbackTimerRef.current !== null) {
+        window.clearTimeout(pasteFallbackTimerRef.current);
+        pasteFallbackTimerRef.current = null;
+      }
+
+      // CRITICAL: Never hijack paste inside any input, textarea, contentEditable, or code editor
+      if (isEditableElement(document.activeElement)) {
+        return;
+      }
+
       const now = Date.now();
-      if (now - lastPasteTimeRef.current < 250) {
+      if (now - lastPasteTimeRef.current < 160) {
         return;
       }
       lastPasteTimeRef.current = now;
 
-      // 1. Prioritize explicit image paste from OS (screenshots, image files)
+      const targetInfo = getPasteTargetPosRef.current();
+
+      // 1. Check custom structured Doks board MIME payload first (supports cross-tab / cross-window paste!)
+      const rawDoksMime = e.clipboardData?.getData(DOKS_CLIPBOARD_MIME);
+      if (rawDoksMime) {
+        const parsed = parseBoardClipboard(rawDoksMime);
+        if (parsed && parsed.nodes.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          await pasteClipboardRef.current(undefined, undefined, {
+            explicitPayload: parsed,
+            skipOsImageCheck: true
+          });
+          return;
+        }
+      }
+
+      // 2. Check explicit Doks clipboard text marker (matches in-memory or localStorage cross-tab payload)
+      const textPlain = e.clipboardData?.getData('text/plain') || '';
+      const markerInfo = isDoksClipboardTextMarker(textPlain);
+      if (markerInfo.isMarker) {
+        const stored = loadClipboardFromStorage();
+        const explicitPayload =
+          stored && (!markerInfo.token || stored.token === markerInfo.token)
+            ? stored
+            : undefined;
+        if (explicitPayload || globalBoardClipboard.nodes.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          await pasteClipboardRef.current(undefined, undefined, {
+            explicitPayload,
+            skipOsImageCheck: true
+          });
+          return;
+        }
+      }
+
+      // 3. Check OS image paste (screenshots, copied images)
       const items = e.clipboardData?.items;
-      let hasImage = false;
       if (items && items.length > 0) {
         for (let i = 0; i < items.length; i++) {
           const item = items[i];
           if (item.type.startsWith('image/')) {
-            hasImage = true;
             const file = item.getAsFile();
             if (file) {
               e.preventDefault();
               e.stopPropagation();
-              const targetPos = (lastMouseCanvasPosRef.current && lastMouseCanvasPosRef.current.x !== 0)
-                ? lastMouseCanvasPosRef.current
-                : screenToCanvas(window.innerWidth / 2, window.innerHeight / 2);
-              await handleUploadFileToBoard(file, targetPos.x, targetPos.y);
+              await handleUploadFileToBoardRef.current(file, targetInfo.x, targetInfo.y);
               return;
             }
           }
         }
       }
 
-      // 2. Check if internal Doks nodes were copied
-      const textPlain = e.clipboardData?.getData('text/plain');
-      const isInternalExplicit = textPlain === '__DOKS_INTERNAL_NODES__' || (!hasImage && globalBoardClipboard.nodes.length > 0 && Date.now() - globalBoardClipboard.copiedAt < 60000);
+      // 4. External plain text vs internal clipboard fallback
+      const trimmedText = textPlain.trim();
+      const hasInternal = globalBoardClipboard.nodes.length > 0 || Boolean(loadClipboardFromStorage()?.nodes.length);
+      const osWriteBlockedRecently =
+        globalBoardClipboard.osWriteSucceeded === false &&
+        globalBoardClipboard.nodes.length > 0 &&
+        Date.now() - globalBoardClipboard.copiedAt < 15000;
 
-      if (isInternalExplicit && globalBoardClipboard.nodes.length > 0) {
+      if (trimmedText.length > 0 && !osWriteBlockedRecently) {
         e.preventDefault();
         e.stopPropagation();
-        const targetPos = (lastMouseCanvasPosRef.current && lastMouseCanvasPosRef.current.x !== 0)
-          ? lastMouseCanvasPosRef.current
-          : screenToCanvas(window.innerWidth / 2, window.innerHeight / 2);
-        pasteClipboard(targetPos.x, targetPos.y);
+        createNodeAtRef.current('sticky', targetInfo.x - 100, targetInfo.y - 65, activeColorRef.current, trimmedText);
         return;
       }
 
-      // If an input/textarea is focused and it's not an image, allow standard native text paste
-      const activeEl = document.activeElement;
-      if (
-        activeEl &&
-        (activeEl.tagName === 'INPUT' ||
-          activeEl.tagName === 'TEXTAREA' ||
-          activeEl.getAttribute('contenteditable') === 'true')
-      ) {
-        return;
-      }
-
-      // 2. If no image, check internal Doks clipboard (copied nodes/edges)
-      const { nodes: clipNodes } = globalBoardClipboard;
-      if (clipNodes.length > 0) {
+      if (hasInternal) {
         e.preventDefault();
-        const targetPos = (lastMouseCanvasPosRef.current && lastMouseCanvasPosRef.current.x !== 0)
-          ? lastMouseCanvasPosRef.current
-          : screenToCanvas(window.innerWidth / 2, window.innerHeight / 2);
-        pasteClipboard(targetPos.x, targetPos.y);
-        return;
-      }
-
-      // 3. Fallback: if plain text in clipboardData, paste as a sticky note on the canvas
-      const text = e.clipboardData?.getData('text/plain');
-      if (text && text.trim().length > 0) {
-        e.preventDefault();
-        const targetPos = (lastMouseCanvasPosRef.current && lastMouseCanvasPosRef.current.x !== 0)
-          ? lastMouseCanvasPosRef.current
-          : screenToCanvas(window.innerWidth / 2, window.innerHeight / 2);
-        createNodeAt('sticky', targetPos.x - 100, targetPos.y - 65, activeColor, text.trim());
+        e.stopPropagation();
+        await pasteClipboardRef.current(undefined, undefined, { skipOsImageCheck: true });
       }
     };
 
     const handleFocusNode = (e: any) => {
       const nodeId = e.detail?.nodeId;
       if (!nodeId) return;
-      const target = nodeLookup.get(nodeId);
+      const target = nodeLookupRef.current.get(nodeId);
       if (target) {
         setSelectedNodeIds(new Set([nodeId]));
         const availW = containerSize.width || window.innerWidth;
@@ -2973,9 +3217,9 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         const cx = target.x + target.w / 2;
         const cy = target.y + target.h / 2;
         animateToViewport({
-          x: availW / 2 - cx * viewport.zoom,
-          y: availH / 2 - cy * viewport.zoom,
-          zoom: Math.max(0.8, viewport.zoom)
+          x: availW / 2 - cx * viewportRef.current.zoom,
+          y: availH / 2 - cy * viewportRef.current.zoom,
+          zoom: Math.max(0.8, viewportRef.current.zoom)
         }, false);
       }
     };
@@ -2989,6 +3233,8 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     window.addEventListener('doks:export-json', handleExportJsonEvent);
     window.addEventListener('doks:export-svg', handleExportSvgEvent);
     window.addEventListener('doks:open-create-board', handleOpenCreateBoardEvent);
+    window.addEventListener('copy', handleWindowCopy);
+    window.addEventListener('cut', handleWindowCut);
     window.addEventListener('paste', handleWindowPaste);
     return () => {
       window.removeEventListener('doks:drop-note', handleDropNoteEvent);
@@ -2996,9 +3242,15 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       window.removeEventListener('doks:export-json', handleExportJsonEvent);
       window.removeEventListener('doks:export-svg', handleExportSvgEvent);
       window.removeEventListener('doks:open-create-board', handleOpenCreateBoardEvent);
+      window.removeEventListener('copy', handleWindowCopy);
+      window.removeEventListener('cut', handleWindowCut);
       window.removeEventListener('paste', handleWindowPaste);
+      if (pasteFallbackTimerRef.current !== null) {
+        window.clearTimeout(pasteFallbackTimerRef.current);
+        pasteFallbackTimerRef.current = null;
+      }
     };
-  }, [boardDoc, yNodes, viewport, nodeLookup, containerSize]);
+  }, [boardDoc, yNodes, containerSize]);
 
   // Sticky / Node Chaining: create next node on Tab or Shift+Enter
   const chainNextSticky = (sourceNode: BoardNodeData, direction: 'right' | 'down') => {
@@ -3028,7 +3280,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         locked: false
       });
 
-      // Auto-connect with arrow
+      // Auto-connect with arrow inheriting active line style & color
       const edgeId = crypto.randomUUID();
       yEdges.set(edgeId, {
         id: edgeId,
@@ -3036,6 +3288,10 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         to: newId,
         fromSide: direction === 'right' ? 'right' : 'bottom',
         toSide: direction === 'right' ? 'left' : 'top',
+        color: defaultLineStyle.color,
+        curveType: defaultLineStyle.curveType,
+        style: defaultLineStyle.style,
+        direction: 'forward',
         deleted: false
       });
     }, 'user');
@@ -3143,6 +3399,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       }
       const pos = screenToCanvas(e.clientX, e.clientY);
       lastMouseCanvasPosRef.current = pos;
+      hasMouseMovedOnCanvasRef.current = true;
       const now = performance.now();
       if (now - lastCursorBroadcastRef.current > 32) {
         lastCursorBroadcastRef.current = now;
@@ -3368,7 +3625,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
 
           let guides: AlignmentGuide[] = [];
           if (!e.altKey) {
-            const snapThreshold = Math.min(4, 3 / currentVp.zoom);
+            const snapThreshold = computeResizeSnapThreshold(currentVp.zoom);
             const candidates: BoxRect[] = (visibleNodesRef.current || [])
               .filter((n) => {
                 if (n.id === currentResizeState.nodeId || n.deleted || n.type === 'drawing') return false;
@@ -3674,6 +3931,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
 
           setSelectedNodeIds(new Set([newId]));
           setActiveTool('select');
+          setActiveFlyout('none');
           startEditingNode(newId, true);
           return;
         }
@@ -3737,6 +3995,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
               });
             }, 'user');
             setActiveTool('select');
+            setActiveFlyout('none');
           }
         } else if (dragDist >= 30) {
           // If dropped on empty canvas after a real drag, open quick connect drop menu
@@ -4143,6 +4402,14 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     animateToViewport(optimal, false);
   };
 
+  const canvasInvZoom = computeInverseZoom(viewport.zoom);
+  const shouldPromoteCanvasLayer = shouldPromoteTransformLayer(
+    viewport.zoom,
+    isViewportAnimating,
+    Boolean(dragState),
+    Boolean(resizeState)
+  );
+
   return (
     <div
       class={`board-container ${activeTool === 'hand' || isSpacePressed ? 'cursor-grab' : ''} ${activeTool === 'arrow' ? 'tool-arrow' : ''} ${gridType === 'lines' ? 'grid-lines' : gridType === 'none' ? 'grid-none' : ''} ${resizeState ? 'is-resizing' : ''} ${dragState ? 'is-dragging' : ''}`}
@@ -4154,14 +4421,6 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       onPointerLeave={() => { setCursorScreenPos(null); awareness.setLocalStateField('cursor', null); }}
       onMouseLeave={() => { setCursorScreenPos(null); awareness.setLocalStateField('cursor', null); }}
       onMouseDown={handleBackgroundPointerDown}
-      onDblClick={(e) => {
-        if (isViewerMode.value) return;
-        const target = e.target as HTMLElement | null;
-        if (target && (target.classList.contains('board-container') || target.classList.contains('board-transform-layer') || target.classList.contains('canvas-grid-svg-layer'))) {
-          const pos = screenToCanvas(e.clientX, e.clientY);
-          createNodeAt('sticky', pos.x - 100, pos.y - 65, activeColor);
-        }
-      }}
       onContextMenu={isBoardLockedReadOnly ? (e) => e.preventDefault() : handleContextMenu}
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
@@ -4667,9 +4926,12 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
             );
           }
           if (kind === 'arrow') {
+            const currentArrowColor = (defaultLineStyle.color || DEFAULT_EDGE_COLOR).toLowerCase();
+            const isPresetArrowColor = EDGE_COLORS.some((c) => c.value.toLowerCase() === currentArrowColor);
             return (
               <div
                 class="miro-flyout-menu liquid-glass-surface"
+                data-testid="arrow-flyout-menu"
                 onMouseDown={(e) => e.stopPropagation()}
                 onClick={(e) => e.stopPropagation()}
               >
@@ -4702,6 +4964,53 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                     </svg>
                     <span>{t("lines.straight")}</span>
                   </button>
+                </div>
+
+                <div class="miro-flyout-title" style={{ marginTop: '10px' }}>{t('dock.line_color')}</div>
+                <div class="miro-arrow-color-grid">
+                  {EDGE_COLORS.map((c) => {
+                    const isActive = currentArrowColor === c.value.toLowerCase();
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        title={c.label}
+                        aria-label={`Default arrow color: ${c.label}`}
+                        aria-pressed={isActive}
+                        data-default-arrow-color={c.value}
+                        class={`edge-color-swatch ${isActive ? 'active' : ''}`}
+                        style={{ backgroundColor: c.value }}
+                        onClick={() => {
+                          setDefaultLineStyle((prev) => ({ ...prev, color: c.value }));
+                          setActiveTool('arrow');
+                        }}
+                      />
+                    );
+                  })}
+                  <label
+                    class={`edge-color-custom-wrap ${!isPresetArrowColor ? 'active' : ''}`}
+                    title="Custom default arrow color"
+                    style={!isPresetArrowColor ? { borderColor: currentArrowColor } : undefined}
+                  >
+                    <span
+                      class="edge-color-custom-preview"
+                      style={!isPresetArrowColor ? { background: currentArrowColor } : undefined}
+                    />
+                    <input
+                      type="color"
+                      class="edge-color-picker-input"
+                      aria-label="Custom default arrow color"
+                      value={/^#[0-9a-f]{6}$/i.test(currentArrowColor) ? currentArrowColor : DEFAULT_EDGE_COLOR}
+                      onInput={(e: Event) => {
+                        const val = (e.target as HTMLInputElement).value;
+                        if (val) setDefaultLineStyle((prev) => ({ ...prev, color: val }));
+                      }}
+                      onChange={(e: Event) => {
+                        const val = (e.target as HTMLInputElement).value;
+                        if (val) setDefaultLineStyle((prev) => ({ ...prev, color: val }));
+                      }}
+                    />
+                  </label>
                 </div>
               </div>
             );
@@ -4915,6 +5224,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                   <button
                     class={`miro-dock-btn ${activeTool === 'arrow' ? 'active' : ''}`}
                     data-tool="arrow"
+                    style={{ position: 'relative' }}
                     onClick={() => {
                       setActiveTool('arrow');
                       setActiveFlyout(activeFlyout === 'arrow' ? 'none' : 'arrow');
@@ -4922,6 +5232,19 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                     title="Arrow Connector (C)"
                   >
                     <Icon name="arrow" size={20} />
+                    <span
+                      data-testid="arrow-color-indicator"
+                      style={{
+                        position: 'absolute',
+                        bottom: '4px',
+                        right: '4px',
+                        width: '6px',
+                        height: '6px',
+                        borderRadius: '50%',
+                        backgroundColor: defaultLineStyle.color || DEFAULT_EDGE_COLOR,
+                        border: '1px solid rgba(0,0,0,0.5)'
+                      }}
+                    />
                   </button>
                   {!isCompactViewport && activeFlyout === 'arrow' && renderFlyout('arrow')}
                 </div>
@@ -5156,15 +5479,25 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         const minTopClearance = 88;
         const isToolbarFlipped = selectionBounds.y - 84 < minTopClearance;
         const rawCenterX = selectionBounds.x + selectionBounds.width / 2;
-        const clampedCenterX = Math.max(260, Math.min(containerSize.width - 260, rawCenterX));
+        const barHalfWidth = 305;
+        const clampedCenterX = containerSize.width > barHalfWidth * 2 + 16
+          ? Math.max(barHalfWidth, Math.min(containerSize.width - barHalfWidth, rawCenterX))
+          : containerSize.width / 2;
+        const maxBottomTop = Math.max(minTopClearance + 44, containerSize.height - 88);
+        const clampedTop = isToolbarFlipped
+          ? Math.max(minTopClearance, Math.min(maxBottomTop - 44, selectionBounds.y + selectionBounds.height + 44))
+          : Math.max(minTopClearance + 44, Math.min(maxBottomTop, selectionBounds.y - 44));
+        const selectedColorKey = selectedNodes.length === 1
+          ? (selectedNodes[0]?.color || 'default')
+          : (selectedNodes.length > 1 && selectedNodes.every((n) => n?.color === selectedNodes[0]?.color))
+            ? (selectedNodes[0]?.color || 'default')
+            : activeColor;
         return (
           <div
             class="floating-inspector-bar liquid-glass-surface"
             style={{
-              left: `${containerSize.width > 540 ? clampedCenterX : containerSize.width / 2}px`,
-              top: isToolbarFlipped
-                ? `${selectionBounds.y + selectionBounds.height + 44}px`
-                : `${selectionBounds.y - 44}px`,
+              left: `${clampedCenterX}px`,
+              top: `${clampedTop}px`,
               transform: isToolbarFlipped ? 'translate(-50%, 0)' : 'translate(-50%, -100%)'
             }}
             onMouseDown={(e) => e.stopPropagation()}
@@ -5175,7 +5508,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
             {Object.entries(CANVAS_COLORS).filter(([k]) => k !== 'default').map(([key, hex]) => (
               <button
                 key={key}
-                class={`palette-swatch ${activeColor === key ? 'active' : ''}`}
+                class={`palette-swatch ${selectedColorKey === key ? 'active' : ''}`}
                 style={{ backgroundColor: hex }}
                 onClick={() => {
                   selectActiveColor(key);
@@ -5366,7 +5699,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
           <button
             class="inspector-btn"
             title={`${t('context.duplicate')} (Ctrl+D)`}
-            onClick={duplicateSelected}
+            onClick={() => duplicateSelected()}
           >
             <Icon name="copy" size={15} />
           </button>
@@ -5395,6 +5728,22 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
             <Icon name="trash" size={15} />
           </button>
         </div>
+        );
+      })()}
+
+      {/* 2b. Screen-Space Floating Edge Inspector Bar (never clipped, crisp at all zoom levels, mobile-docked) */}
+      {!isViewerMode.value && !isBoardLockedReadOnly && selectedEdgeId && (() => {
+        const selectedEdge = canvasEdges.find((e) => e.id === selectedEdgeId);
+        if (!selectedEdge) return null;
+        return (
+          <EdgeInspectorBar
+            edge={selectedEdge}
+            nodesMap={nodesBoxMap}
+            viewport={viewport}
+            containerSize={containerSize}
+            onUpdateEdge={handleUpdateEdge}
+            onDeleteEdge={handleDeleteEdge}
+          />
         );
       })()}
 
@@ -5528,12 +5877,30 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         );
       })()}
 
+      {/* Screen-space unified group frame during multi-selection */}
+      {selectedNodeIds.size > 1 && selectionBounds && (
+        <div
+          class="multi-selection-bounds-box"
+          data-testid="multi-selection-bounds"
+          style={{
+            left: `${selectionBounds.x - 4}px`,
+            top: `${selectionBounds.y - 4}px`,
+            width: `${selectionBounds.width + 8}px`,
+            height: `${selectionBounds.height + 8}px`
+          }}
+        />
+      )}
+
       {/* Infinite Scaled Layer */}
       <div
         class="board-transform-layer"
         style={{
           transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.zoom})`,
-          transformOrigin: '0 0'
+          transformOrigin: '0 0',
+          willChange: shouldPromoteCanvasLayer ? 'transform' : 'auto',
+          backfaceVisibility: shouldPromoteCanvasLayer ? 'hidden' : 'visible',
+          ['--canvas-zoom' as any]: String(viewport.zoom),
+          ['--inv-zoom' as any]: String(canvasInvZoom)
         }}
       >
 
@@ -5560,6 +5927,9 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
           readOnly={isBoardLockedReadOnly}
           onSelectEdge={(id) => {
             if (isViewerMode.value) return;
+            setContextMenu(null);
+            setQuickConnect(null);
+            setActiveFlyout('none');
             setSelectedEdgeId(id);
             if (id) setSelectedNodeIds(new Set());
           }}
@@ -5591,34 +5961,44 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
             zIndex: 13
           }}
         >
-          <defs>
-            <marker
-              id="arrow-marker"
-              viewBox="0 0 10 10"
-              refX="8"
-              refY="5"
-              markerWidth="6"
-              markerHeight="6"
-              orient="auto-start-reverse"
-            >
-              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent, #7c8cff)" />
-            </marker>
-            <marker
-              id="arrow-marker-start"
-              viewBox="0 0 10 10"
-              refX="2"
-              refY="5"
-              markerWidth="6"
-              markerHeight="6"
-              orient="auto-start-reverse"
-            >
-              <path d="M 10 1 L 0 5 L 10 9 z" fill="var(--accent, #7c8cff)" />
-            </marker>
-          </defs>
+          {(() => {
+            const previewColor = reconnectEdgeState
+              ? (yEdges.get(reconnectEdgeState.edgeId)?.color || defaultLineStyle.color || DEFAULT_EDGE_COLOR)
+              : (defaultLineStyle.color || DEFAULT_EDGE_COLOR);
+            return (
+              <defs>
+                <marker
+                  id="arrow-marker"
+                  viewBox="0 0 10 10"
+                  refX="8"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill={previewColor} />
+                </marker>
+                <marker
+                  id="arrow-marker-start"
+                  viewBox="0 0 10 10"
+                  refX="2"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 10 1 L 0 5 L 10 9 z" fill={previewColor} />
+                </marker>
+              </defs>
+            );
+          })()}
 
-          {/* Smart Alignment Snap Lines & Markers */}
+          {/* Smart Alignment Snap Lines & Markers (zoom-invariant screen thickness) */}
           {alignmentGuides.map((g, i) => {
             const isVert = g.type === 'vertical';
+            const guideStroke = 1.5 * canvasInvZoom;
+            const guideDash = `${4 * canvasInvZoom} ${4 * canvasInvZoom}`;
+            const crossArm = 4 * canvasInvZoom;
             return (
               <g key={`guide-${i}`} class="smart-guide-group">
                 {/* Finite dashed line segment */}
@@ -5628,23 +6008,26 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                   y1={isVert ? g.start : g.pos}
                   x2={isVert ? g.pos : g.end}
                   y2={isVert ? g.end : g.pos}
+                  strokeWidth={guideStroke}
+                  strokeDasharray={guideDash}
                 />
                 {/* Cross / tick markers at snap intersections */}
                 {g.snapPoints.map((pt, pi) => (
                   <g key={`pt-${pi}`} class="smart-guide-marker">
-                    <line x1={pt.x - 4} y1={pt.y} x2={pt.x + 4} y2={pt.y} />
-                    <line x1={pt.x} y1={pt.y - 4} x2={pt.x} y2={pt.y + 4} />
+                    <line x1={pt.x - crossArm} y1={pt.y} x2={pt.x + crossArm} y2={pt.y} strokeWidth={guideStroke} />
+                    <line x1={pt.x} y1={pt.y - crossArm} x2={pt.x} y2={pt.y + crossArm} strokeWidth={guideStroke} />
                   </g>
                 ))}
                 {/* Distance pill badge when spacing matches */}
                 {g.distanceLabel && (
-                  <g class="smart-guide-badge" transform={`translate(${g.distanceLabel.x}, ${g.distanceLabel.y})`}>
+                  <g class="smart-guide-badge" transform={`translate(${g.distanceLabel.x}, ${g.distanceLabel.y}) scale(${canvasInvZoom})`}>
                     <rect
                       class="smart-guide-pill"
                       x="-20"
                       y="-10"
                       width="40"
                       height="20"
+                      rx="4"
                     />
                     <text class="smart-guide-text">
                       {g.distanceLabel.text}
@@ -5655,110 +6038,112 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
             );
           })}
 
-          {/* Live edge reconnection dragging line with accurate curveType */}
-          {reconnectEdgeState && (
-            <g class="connecting-preview-group pointer-events-none">
-              <path
-                d={(() => {
-                  const edge = yEdges.get(reconnectEdgeState.edgeId);
-                  const curve = (edge?.curveType as any) || defaultLineStyle.curveType;
-                  const dx = reconnectEdgeState.currentX - reconnectEdgeState.startPoint.x;
-                  const dy = reconnectEdgeState.currentY - reconnectEdgeState.startPoint.y;
-                  const defaultTargetSide = Math.abs(dx) > Math.abs(dy)
-                    ? (dx > 0 ? 'left' : 'right')
-                    : (dy > 0 ? 'top' : 'bottom');
-                  const targetSide = reconnectEdgeState.snappedTarget
-                    ? reconnectEdgeState.snappedTarget.side
-                    : defaultTargetSide;
-                  const targetX = reconnectEdgeState.snappedTarget ? reconnectEdgeState.snappedTarget.point.x : reconnectEdgeState.currentX;
-                  const targetY = reconnectEdgeState.snappedTarget ? reconnectEdgeState.snappedTarget.point.y : reconnectEdgeState.currentY;
-
-                  const sourceSide = reconnectEdgeState.which === 'from'
-                    ? (edge?.toSide || 'left')
-                    : (edge?.fromSide || 'right');
-
-                  const res = buildEdgeSvgPath(
-                    reconnectEdgeState.startPoint.x,
-                    reconnectEdgeState.startPoint.y,
-                    sourceSide,
-                    targetX,
-                    targetY,
-                    targetSide,
-                    curve
-                  );
-                  return typeof res === 'string' ? res : (res as any).path;
-                })()}
-                class="connecting-preview-line"
-                stroke="#8b5cf6"
-                strokeWidth="2.5"
-                strokeDasharray="5 5"
-                fill="none"
-                markerEnd="url(#arrow-marker)"
-              />
-              {reconnectEdgeState.snappedTarget && (
-                <circle
-                  cx={reconnectEdgeState.snappedTarget.point.x}
-                  cy={reconnectEdgeState.snappedTarget.point.y}
-                  r="7"
-                  class="magnetic-snap-ring"
+          {/* Live edge reconnection dragging line with accurate curveType & color */}
+          {reconnectEdgeState && (() => {
+            const edge = yEdges.get(reconnectEdgeState.edgeId);
+            const reconnectColor = edge?.color || defaultLineStyle.color || DEFAULT_EDGE_COLOR;
+            const curve = (edge?.curveType as any) || defaultLineStyle.curveType;
+            const dx = reconnectEdgeState.currentX - reconnectEdgeState.startPoint.x;
+            const dy = reconnectEdgeState.currentY - reconnectEdgeState.startPoint.y;
+            const defaultTargetSide = Math.abs(dx) > Math.abs(dy)
+              ? (dx > 0 ? 'left' : 'right')
+              : (dy > 0 ? 'top' : 'bottom');
+            const targetSide = reconnectEdgeState.snappedTarget
+              ? reconnectEdgeState.snappedTarget.side
+              : defaultTargetSide;
+            const targetX = reconnectEdgeState.snappedTarget ? reconnectEdgeState.snappedTarget.point.x : reconnectEdgeState.currentX;
+            const targetY = reconnectEdgeState.snappedTarget ? reconnectEdgeState.snappedTarget.point.y : reconnectEdgeState.currentY;
+            const sourceSide = reconnectEdgeState.which === 'from'
+              ? (edge?.toSide || 'left')
+              : (edge?.fromSide || 'right');
+            const res = buildEdgeSvgPath(
+              reconnectEdgeState.startPoint.x,
+              reconnectEdgeState.startPoint.y,
+              sourceSide,
+              targetX,
+              targetY,
+              targetSide,
+              curve
+            );
+            const pathD = typeof res === 'string' ? res : (res as any).path;
+            return (
+              <g class="connecting-preview-group pointer-events-none">
+                <path
+                  d={pathD}
+                  class="connecting-preview-line"
+                  stroke={reconnectColor}
+                  strokeWidth="2.5"
+                  strokeDasharray="5 5"
+                  fill="none"
+                  markerEnd="url(#arrow-marker)"
                 />
-              )}
-            </g>
-          )}
+                {reconnectEdgeState.snappedTarget && (
+                  <circle
+                    cx={reconnectEdgeState.snappedTarget.point.x}
+                    cy={reconnectEdgeState.snappedTarget.point.y}
+                    r="7"
+                    class="magnetic-snap-ring"
+                  />
+                )}
+              </g>
+            );
+          })()}
 
-          {/* Temporary arrow during drag with live magnetic snap & correct curveType */}
-          {connectingState && (
-            <g class="connecting-preview-group pointer-events-none">
-              <path
-                d={(() => {
-                  const curve = defaultLineStyle.curveType;
-                  if (connectingState.snappedTarget) {
-                    const res = buildEdgeSvgPath(
-                      connectingState.startX,
-                      connectingState.startY,
-                      connectingState.fromSide,
-                      connectingState.snappedTarget.point.x,
-                      connectingState.snappedTarget.point.y,
-                      connectingState.snappedTarget.side,
-                      curve
-                    );
-                    return typeof res === 'string' ? res : (res as any).path;
-                  }
-                  // When dragging in free space, dynamically select port direction relative to cursor
-                  const dx = connectingState.currentX - connectingState.startX;
-                  const dy = connectingState.currentY - connectingState.startY;
-                  const targetSide = Math.abs(dx) > Math.abs(dy)
-                    ? (dx > 0 ? 'left' : 'right')
-                    : (dy > 0 ? 'top' : 'bottom');
-
-                  const res = buildEdgeSvgPath(
-                    connectingState.startX,
-                    connectingState.startY,
-                    connectingState.fromSide,
-                    connectingState.currentX,
-                    connectingState.currentY,
-                    targetSide,
-                    curve
-                  );
-                  return typeof res === 'string' ? res : (res as any).path;
-                })()}
-                class="connecting-preview-line"
-                stroke="#8b5cf6"
-                strokeWidth="2.5"
-                strokeDasharray="5 5"
-                fill="none"
-                markerEnd="url(#arrow-marker)"
-              />
-              {connectingState.snappedTarget && (
-                <circle
-                  cx={connectingState.snappedTarget.point.x}
-                  cy={connectingState.snappedTarget.point.y}
-                  r="7"
-                  class="magnetic-snap-ring"
+          {/* Temporary arrow during drag with live magnetic snap, curveType & selected arrow color */}
+          {connectingState && (() => {
+            const connectColor = defaultLineStyle.color || DEFAULT_EDGE_COLOR;
+            const curve = defaultLineStyle.curveType;
+            let pathD: string;
+            if (connectingState.snappedTarget) {
+              const res = buildEdgeSvgPath(
+                connectingState.startX,
+                connectingState.startY,
+                connectingState.fromSide,
+                connectingState.snappedTarget.point.x,
+                connectingState.snappedTarget.point.y,
+                connectingState.snappedTarget.side,
+                curve
+              );
+              pathD = typeof res === 'string' ? res : (res as any).path;
+            } else {
+              const dx = connectingState.currentX - connectingState.startX;
+              const dy = connectingState.currentY - connectingState.startY;
+              const targetSide = Math.abs(dx) > Math.abs(dy)
+                ? (dx > 0 ? 'left' : 'right')
+                : (dy > 0 ? 'top' : 'bottom');
+              const res = buildEdgeSvgPath(
+                connectingState.startX,
+                connectingState.startY,
+                connectingState.fromSide,
+                connectingState.currentX,
+                connectingState.currentY,
+                targetSide,
+                curve
+              );
+              pathD = typeof res === 'string' ? res : (res as any).path;
+            }
+            return (
+              <g class="connecting-preview-group pointer-events-none">
+                <path
+                  d={pathD}
+                  class="connecting-preview-line"
+                  stroke={connectColor}
+                  strokeWidth="2.5"
+                  strokeDasharray="5 5"
+                  fill="none"
+                  markerEnd="url(#arrow-marker)"
                 />
-              )}
-            </g>
-          )}
+                {connectingState.snappedTarget && (
+                  <circle
+                    cx={connectingState.snappedTarget.point.x}
+                    cy={connectingState.snappedTarget.point.y}
+                    r="7"
+                    class="magnetic-snap-ring"
+                  />
+                )}
+              </g>
+            );
+          })()}
         </svg>
 
         {/* Real-time Ghost Drop Preview Card */}
@@ -5817,6 +6202,17 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
             borderBottom: `1px solid ${nodeColorHex}44`
           } : undefined;
 
+          const nodeLod = computeNodeOverlayLod({
+            nodeWidth: node.w,
+            nodeHeight: node.h,
+            zoom: viewport.zoom,
+            isSelected,
+            selectionCount: selectedNodeIds.size,
+            isArrowTool: activeTool === 'arrow',
+            isLocked: Boolean(node.locked),
+            isViewer: Boolean(isViewerMode.value)
+          });
+
           return (
             <div
               key={node.id}
@@ -5838,33 +6234,34 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                 if (!isViewerMode.value) startEditingNode(node.id, false);
               }}
             >
-              {/* 4 Magnetic Connector Ports */}
-              {!isViewerMode.value && (() => {
-                const invZoom = 1 / Math.max(0.005, viewport.zoom);
-                const portTransform = (side: PortSide) => `${side === 'top' || side === 'bottom' ? 'translateX(-50%)' : 'translateY(-50%)'} scale(${invZoom})`;
+              {/* 4 Magnetic Connector Ports (constant screen-space 24px outward clearance from outer border) */}
+              {!isViewerMode.value && nodeLod.showPorts && (() => {
+                const nodeBorderWorld = node.type === 'shape' ? 0 : 2;
+                const portOff = `${-(nodeBorderWorld + nodeLod.portOffsetWorld)}px`;
+                const portScale = `scale(${nodeLod.invZoom})`;
                 return (
                   <>
                     <div
                       class="magnetic-port port-top"
-                      style={{ transform: portTransform('top'), transformOrigin: 'center bottom' }}
+                      style={{ top: portOff, left: '50%', transform: `translate(-50%, -50%) ${portScale}`, transformOrigin: 'center center' }}
                       onMouseDown={(e) => handlePortPointerDown(node.id, 'top', e as any)}
                       onPointerDown={(e) => handlePortPointerDown(node.id, 'top', e as any)}
                     />
                     <div
                       class="magnetic-port port-right"
-                      style={{ transform: portTransform('right'), transformOrigin: 'left center' }}
+                      style={{ top: '50%', right: portOff, transform: `translate(50%, -50%) ${portScale}`, transformOrigin: 'center center' }}
                       onMouseDown={(e) => handlePortPointerDown(node.id, 'right', e as any)}
                       onPointerDown={(e) => handlePortPointerDown(node.id, 'right', e as any)}
                     />
                     <div
                       class="magnetic-port port-bottom"
-                      style={{ transform: portTransform('bottom'), transformOrigin: 'center top' }}
+                      style={{ bottom: portOff, left: '50%', transform: `translate(-50%, 50%) ${portScale}`, transformOrigin: 'center center' }}
                       onMouseDown={(e) => handlePortPointerDown(node.id, 'bottom', e as any)}
                       onPointerDown={(e) => handlePortPointerDown(node.id, 'bottom', e as any)}
                     />
                     <div
                       class="magnetic-port port-left"
-                      style={{ transform: portTransform('left'), transformOrigin: 'right center' }}
+                      style={{ top: '50%', left: portOff, transform: `translate(-50%, -50%) ${portScale}`, transformOrigin: 'center center' }}
                       onMouseDown={(e) => handlePortPointerDown(node.id, 'left', e as any)}
                       onPointerDown={(e) => handlePortPointerDown(node.id, 'left', e as any)}
                     />
@@ -7508,33 +7905,46 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                 </span>
               )}
 
-              {/* 8-Point Resize Handles (nw, n, ne, e, se, s, sw, w) */}
-              {isSelected && !node.locked && !isViewerMode.value && (
+              {/* 8-Point Resize Handles (zero-drift center-pinned with zoom LOD) */}
+              {nodeLod.showCornerHandles && (
                 <div class="node-resize-handles-layer">
-                  {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as ResizeHandle[]).map((handle) => (
-                    <div
-                      key={handle}
-                      class={`resize-handle handle-${handle}`}
-                      style={{
-                        transform: `scale(${1 / Math.max(0.005, viewport.zoom)})`,
-                        transformOrigin: HANDLE_ANCHORS[handle] || 'center'
-                      }}
-                      onMouseDown={(e) => {
-                        e.stopPropagation();
-                        setResizeState({
-                          nodeId: node.id,
-                          handle,
-                          startX: e.clientX,
-                          startY: e.clientY,
-                          startW: node.w,
-                          startH: node.h,
-                          startXPos: node.x,
-                          startYPos: node.y,
-                          startFontSize: node.fontSize || calculateAutoFontSize(node.text, node.w, node.h, node.type)
-                        });
-                      }}
-                    />
-                  ))}
+                  {([
+                    'nw',
+                    ...(nodeLod.showHorizontalEdgeHandles ? ['n'] : []),
+                    'ne',
+                    ...(nodeLod.showVerticalEdgeHandles ? ['e'] : []),
+                    'se',
+                    ...(nodeLod.showHorizontalEdgeHandles ? ['s'] : []),
+                    'sw',
+                    ...(nodeLod.showVerticalEdgeHandles ? ['w'] : [])
+                  ] as ResizeHandle[]).map((handle) => {
+                    const isCorner = handle.length === 2;
+                    const handleScale = isCorner ? nodeLod.cornerHandleScale : nodeLod.edgeHandleScale;
+                    return (
+                      <div
+                        key={handle}
+                        class={`resize-handle handle-${handle}`}
+                        style={{
+                          transform: `translate(-50%, -50%) scale(${handleScale})`,
+                          transformOrigin: 'center center'
+                        }}
+                        onMouseDown={(e) => {
+                          e.stopPropagation();
+                          setResizeState({
+                            nodeId: node.id,
+                            handle,
+                            startX: e.clientX,
+                            startY: e.clientY,
+                            startW: node.w,
+                            startH: node.h,
+                            startXPos: node.x,
+                            startYPos: node.y,
+                            startFontSize: node.fontSize || calculateAutoFontSize(node.text, node.w, node.h, node.type)
+                          });
+                        }}
+                      />
+                    );
+                  })}
                 </div>
               )}
 
@@ -7648,13 +8058,14 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
           />
         )}
 
-        {/* Remote Realtime Awareness Cursors */}
+        {/* Remote Realtime Awareness Cursors (zoom-invariant screen size) */}
         {remoteCursors.map((c) => (
           <div
             key={c.clientId}
             class="remote-cursor-pointer"
             style={{
-              transform: `translate3d(${c.x}px, ${c.y}px, 0)`
+              transform: `translate3d(${c.x}px, ${c.y}px, 0) scale(${canvasInvZoom})`,
+              transformOrigin: '0 0'
             }}
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill={c.color} stroke="#ffffff" stroke-width="1.5">
@@ -7667,178 +8078,238 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         ))}
       </div>
 
-      {/* Quick Connect Drop Mini-Menu on Empty Space */}
-      {!isViewerMode.value && quickConnect && (
-        <div
-          class="quick-connect-menu liquid-glass-surface"
-          style={{ left: `${quickConnect.x}px`, top: `${quickConnect.y}px` }}
-          onMouseDown={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <div class="quick-connect-header">{t('canvas.create_and_connect')}</div>
-          <button
-            class="quick-connect-btn"
-            onClick={() => {
-              const newId = crypto.randomUUID();
-              const nodeMap = new Y.Map();
-              boardDoc.transact(() => {
-                yNodes.set(newId, nodeMap);
-                setNodeProperties(nodeMap, {
-                  id: newId,
-                  type: 'sticky',
-                  x: Math.round(quickConnect.canvasX),
-                  y: Math.round(quickConnect.canvasY),
-                  w: 200,
-                  h: 130,
-                  text: '',
-                  color: activeColor,
-                  author: agentStatus.value?.memberName || 'User',
-                  done: false,
-                  z: 1,
-                  deleted: false,
-                  locked: false
-                });
-                const edgeId = crypto.randomUUID();
-                yEdges.set(edgeId, {
-                  id: edgeId,
-                  from: quickConnect.fromNodeId,
-                  to: newId,
-                  fromSide: quickConnect.fromSide,
-                  toSide: 'left',
-                  deleted: false
-                });
-              }, 'user');
-              setSelectedNodeIds(new Set([newId]));
-              setActiveTool('select');
-              setQuickConnect(null);
-            }}
+      {/* Quick Connect Drop Mini-Menu on Empty Space (clamped to viewport) */}
+      {!isViewerMode.value && quickConnect && (() => {
+        const clampedQLeft = Math.max(8, Math.min(containerSize.width - 204, quickConnect.x));
+        const clampedQTop = Math.max(8, Math.min(containerSize.height - 172, quickConnect.y));
+        return (
+          <div
+            class="quick-connect-menu liquid-glass-surface"
+            style={{ left: `${clampedQLeft}px`, top: `${clampedQTop}px` }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
           >
-            <Icon name="sticky" size={14} />
-            <span>{t('toolbar.sticky')}</span>
-          </button>
-          <button
-            class="quick-connect-btn"
-            onClick={() => {
-              pendingConnectFromRef.current = {
-                fromNodeId: quickConnect.fromNodeId,
-                fromSide: quickConnect.fromSide
-              };
-              setPickerPos({ x: quickConnect.canvasX, y: quickConnect.canvasY });
-              setIsNotePickerOpen(true);
-              setQuickConnect(null);
-            }}
-          >
-            <Icon name="note-card" size={14} />
-            <span>{t('canvas.note')}</span>
-          </button>
-          <button
-            class="quick-connect-btn"
-            onClick={() => {
-              createNodeAt('text', quickConnect.canvasX, quickConnect.canvasY);
-              setQuickConnect(null);
-            }}
-          >
-            <Icon name="text" size={14} />
-            <span>{t('canvas.text')}</span>
-          </button>
-        </div>
-      )}
+            <div class="quick-connect-header">{t('canvas.create_and_connect')}</div>
+            <button
+              class="quick-connect-btn"
+              onClick={() => {
+                const newId = crypto.randomUUID();
+                const nodeMap = new Y.Map();
+                boardDoc.transact(() => {
+                  yNodes.set(newId, nodeMap);
+                  setNodeProperties(nodeMap, {
+                    id: newId,
+                    type: 'sticky',
+                    x: Math.round(quickConnect.canvasX),
+                    y: Math.round(quickConnect.canvasY),
+                    w: 200,
+                    h: 130,
+                    text: '',
+                    color: activeColor,
+                    author: agentStatus.value?.memberName || 'User',
+                    done: false,
+                    z: 1,
+                    deleted: false,
+                    locked: false
+                  });
+                  const edgeId = crypto.randomUUID();
+                  yEdges.set(edgeId, {
+                    id: edgeId,
+                    from: quickConnect.fromNodeId,
+                    to: newId,
+                    fromSide: quickConnect.fromSide,
+                    toSide: 'left',
+                    color: defaultLineStyle.color,
+                    curveType: defaultLineStyle.curveType,
+                    style: defaultLineStyle.style,
+                    direction: 'forward',
+                    deleted: false
+                  });
+                }, 'user');
+                setSelectedNodeIds(new Set([newId]));
+                setActiveTool('select');
+                setQuickConnect(null);
+              }}
+            >
+              <Icon name="sticky" size={14} />
+              <span>{t('toolbar.sticky')}</span>
+            </button>
+            <button
+              class="quick-connect-btn"
+              onClick={() => {
+                pendingConnectFromRef.current = {
+                  fromNodeId: quickConnect.fromNodeId,
+                  fromSide: quickConnect.fromSide
+                };
+                setPickerPos({ x: quickConnect.canvasX, y: quickConnect.canvasY });
+                setIsNotePickerOpen(true);
+                setQuickConnect(null);
+              }}
+            >
+              <Icon name="note-card" size={14} />
+              <span>{t('canvas.note')}</span>
+            </button>
+            <button
+              class="quick-connect-btn"
+              onClick={() => {
+                createNodeAt('text', quickConnect.canvasX, quickConnect.canvasY);
+                setQuickConnect(null);
+              }}
+            >
+              <Icon name="text" size={14} />
+              <span>{t('canvas.text')}</span>
+            </button>
+          </div>
+        );
+      })()}
 
-      {/* Custom Right-Click Context Menu */}
-      {!isViewerMode.value && contextMenu && (
-        <div
-          class="canvas-context-menu liquid-glass-surface"
-          style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
-          onMouseDown={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
-        >
+      {/* Custom Right-Click Context Menu (clamped to viewport + Copy / Cut / Duplicate / Paste) */}
+      {!isViewerMode.value && contextMenu && (() => {
+        const hasTargetNodes = Boolean(contextMenu.nodeId || selectedNodeIds.size > 0);
+        const contextTargetIds =
+          selectedNodeIds.size > 0 && (!contextMenu.nodeId || selectedNodeIds.has(contextMenu.nodeId))
+            ? Array.from(selectedNodeIds)
+            : contextMenu.nodeId
+              ? [contextMenu.nodeId]
+              : [];
+        const estMenuH = hasTargetNodes ? 372 : 248;
+        const clampedMenuLeft = Math.max(8, Math.min(containerSize.width - 224, contextMenu.x));
+        const clampedMenuTop = Math.max(8, Math.min(containerSize.height - estMenuH, contextMenu.y));
+        return (
           <div
-            class="context-menu-item"
-            onClick={() => {
-              createNodeAt('sticky', contextMenu.canvasX, contextMenu.canvasY);
-              setContextMenu(null);
-            }}
+            class="canvas-context-menu liquid-glass-surface"
+            data-testid="canvas-context-menu"
+            style={{ left: `${clampedMenuLeft}px`, top: `${clampedMenuTop}px` }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
           >
-            <Icon name="sticky" size={14} />
-            <span>{t("context.sticky_here")}</span>
+            <div
+              class="context-menu-item"
+              onClick={() => {
+                createNodeAt('sticky', contextMenu.canvasX, contextMenu.canvasY);
+                setContextMenu(null);
+              }}
+            >
+              <Icon name="sticky" size={14} />
+              <span>{t("context.sticky_here")}</span>
+            </div>
+            <div
+              class="context-menu-item"
+              onClick={() => {
+                setPickerPos({ x: contextMenu.canvasX, y: contextMenu.canvasY });
+                setIsNotePickerOpen(true);
+                setContextMenu(null);
+              }}
+            >
+              <Icon name="note-card" size={14} />
+              <span>{t("context.create_note")}</span>
+            </div>
+            {hasTargetNodes && (
+              <>
+                <div class="context-menu-divider" />
+                <div
+                  class="context-menu-item"
+                  data-testid="context-menu-copy"
+                  onClick={() => {
+                    copySelected(undefined, false, contextTargetIds);
+                    setContextMenu(null);
+                  }}
+                >
+                  <Icon name="copy" size={14} />
+                  <span>{contextTargetIds.length > 1 ? `${t("context.copy")} (${contextTargetIds.length})` : t("context.copy")}</span>
+                </div>
+                <div
+                  class="context-menu-item"
+                  data-testid="context-menu-cut"
+                  onClick={() => {
+                    cutSelected(undefined, contextTargetIds);
+                    setContextMenu(null);
+                  }}
+                >
+                  <Icon name="x" size={14} />
+                  <span>{contextTargetIds.length > 1 ? `${t("context.cut")} (${contextTargetIds.length})` : t("context.cut")}</span>
+                </div>
+                <div
+                  class="context-menu-item"
+                  data-testid="context-menu-duplicate"
+                  onClick={() => {
+                    duplicateSelected(contextTargetIds);
+                    setContextMenu(null);
+                  }}
+                >
+                  <Icon name="layers" size={14} />
+                  <span>{t("context.duplicate")}</span>
+                </div>
+              </>
+            )}
+            <div
+              class="context-menu-item"
+              data-testid="context-menu-paste"
+              onClick={() => {
+                pasteClipboard(contextMenu.canvasX, contextMenu.canvasY, { anchorToTarget: true });
+                setContextMenu(null);
+              }}
+            >
+              <Icon name="copy" size={14} />
+              <span>{t("context.paste")}</span>
+            </div>
+            <div class="context-menu-divider" />
+            <div
+              class="context-menu-item"
+              onClick={() => {
+                const allIds = new Set(nodesList.filter((n) => !n.deleted && n.type !== 'drawing').map((n) => n.id));
+                setSelectedNodeIds(allIds);
+                setContextMenu(null);
+              }}
+            >
+              <Icon name="select" size={14} />
+              <span>{t("context.select_all")}</span>
+            </div>
+            <div
+              class="context-menu-item"
+              onClick={() => {
+                setShowAiModal(true);
+                setContextMenu(null);
+              }}
+            >
+              <Icon name="cpu" size={14} />
+              <span>{t("context.ai_export")}</span>
+            </div>
+            <div
+              class="context-menu-item"
+              onClick={() => {
+                const ids = Array.from(selectedNodeIds).length > 0 ? Array.from(selectedNodeIds) : nodesList.filter((n) => !n.deleted).map((n) => n.id);
+                handleOpenTransferModal(ids);
+                setContextMenu(null);
+              }}
+            >
+              <Icon name={effectiveScope === 'solo' ? 'promote' : 'fork'} size={14} />
+              <span>{effectiveScope === 'solo' ? t('canvas.move_to_team') : t('canvas.move_to_solo')}</span>
+            </div>
+            {hasTargetNodes && (
+              <>
+                <div class="context-menu-divider" />
+                <div
+                  class="context-menu-item danger"
+                  onClick={() => {
+                    if (selectedNodeIds.size > 0 && (!contextMenu.nodeId || selectedNodeIds.has(contextMenu.nodeId))) {
+                      deleteSelected();
+                    } else if (contextMenu.nodeId) {
+                      deleteSingleNode(contextMenu.nodeId);
+                    } else {
+                      deleteSelected();
+                    }
+                    setContextMenu(null);
+                  }}
+                >
+                  <Icon name="trash" size={14} />
+                  <span>{selectedNodeIds.size > 1 ? `${t("context.delete")} (${selectedNodeIds.size})` : t("context.delete")}</span>
+                </div>
+              </>
+            )}
           </div>
-          <div
-            class="context-menu-item"
-            onClick={() => {
-              setPickerPos({ x: contextMenu.canvasX, y: contextMenu.canvasY });
-              setIsNotePickerOpen(true);
-              setContextMenu(null);
-            }}
-          >
-            <Icon name="note-card" size={14} />
-            <span>{t("context.create_note")}</span>
-          </div>
-          <div
-            class="context-menu-item"
-            onClick={() => {
-              pasteClipboard(contextMenu.canvasX, contextMenu.canvasY);
-              setContextMenu(null);
-            }}
-          >
-            <Icon name="copy" size={14} />
-            <span>{t("context.paste")}</span>
-          </div>
-          <div class="context-menu-divider" />
-          <div
-            class="context-menu-item"
-            onClick={() => {
-              const allIds = new Set(nodesList.filter((n) => !n.deleted && n.type !== 'drawing').map((n) => n.id));
-              setSelectedNodeIds(allIds);
-              setContextMenu(null);
-            }}
-          >
-            <Icon name="select" size={14} />
-            <span>{t("context.select_all")}</span>
-          </div>
-          <div
-            class="context-menu-item"
-            onClick={() => {
-              setShowAiModal(true);
-              setContextMenu(null);
-            }}
-          >
-            <Icon name="cpu" size={14} />
-            <span>{t("context.ai_export")}</span>
-          </div>
-          <div
-            class="context-menu-item"
-            onClick={() => {
-              const ids = Array.from(selectedNodeIds).length > 0 ? Array.from(selectedNodeIds) : nodesList.filter((n) => !n.deleted).map((n) => n.id);
-              handleOpenTransferModal(ids);
-              setContextMenu(null);
-            }}
-          >
-            <Icon name={effectiveScope === 'solo' ? 'promote' : 'fork'} size={14} />
-            <span>{effectiveScope === 'solo' ? t('canvas.move_to_team') : t('canvas.move_to_solo')}</span>
-          </div>
-          {(contextMenu.nodeId || selectedNodeIds.size > 0) && (
-            <>
-              <div class="context-menu-divider" />
-              <div
-                class="context-menu-item danger"
-                onClick={() => {
-                  if (selectedNodeIds.size > 0 && (!contextMenu.nodeId || selectedNodeIds.has(contextMenu.nodeId))) {
-                    deleteSelected();
-                  } else if (contextMenu.nodeId) {
-                    deleteSingleNode(contextMenu.nodeId);
-                  } else {
-                    deleteSelected();
-                  }
-                  setContextMenu(null);
-                }}
-              >
-                <Icon name="trash" size={14} />
-                <span>{selectedNodeIds.size > 1 ? `${t("context.delete")} (${selectedNodeIds.size})` : t("context.delete")}</span>
-              </div>
-            </>
-          )}
-        </div>
-      )}
+        );
+      })()}
 
       {showAiModal && (
         <AiExportModal

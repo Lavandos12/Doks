@@ -51,7 +51,11 @@ export const globalBoardClipboard: {
   edges: any[];
   copiedAt: number;
   sourceScope?: WorkspaceScope;
-} = { nodes: [], edges: [], copiedAt: 0 };
+  sourceBoardId?: string;
+  token?: string;
+  pasteCount: number;
+  osWriteSucceeded?: boolean;
+} = { nodes: [], edges: [], copiedAt: 0, pasteCount: 0 };
 
 // Two-Tier Workspace Scope
 const isCloudHost = typeof window !== 'undefined' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
