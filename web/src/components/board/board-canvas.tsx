@@ -73,6 +73,14 @@ import {
   computeResizeSnapThreshold,
   computePinchAnchor
 } from '../../utils/canvasGraphics.js';
+import {
+  isElementScrollable,
+  shouldCardOwnWheel,
+  isPointerOnScrollbar,
+  shouldEnableTextareaPointerEvents,
+  findScrollableCardElement,
+  applyScrollDelta
+} from '../../utils/canvasScroll.js';
 import { useCanvasDropZone } from '../../hooks/useCanvasDropZone.js';
 import { seedDefaultBoard } from './board-seed.js';
 import { Icon, type IconName } from '../Icons.js';
@@ -491,7 +499,9 @@ function NoteCardContent({ noteId, scope, fallbackTitle, fontSize }: NoteCardCon
         fontSize: fontSize ? `${fontSize}px` : undefined
       }}
       onWheel={(e) => {
-        if (!e.ctrlKey && !e.metaKey) e.stopPropagation();
+        if (!e.ctrlKey && !e.metaKey && shouldCardOwnWheel(e.currentTarget, e.deltaX, e.deltaY)) {
+          e.stopPropagation();
+        }
       }}
       onMouseDown={(e) => e.stopPropagation()}
     >
@@ -553,6 +563,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     requestAnimationFrame(() => {
       const el = document.getElementById(`node-textarea-${id}`) as HTMLTextAreaElement | HTMLInputElement | null;
       if (el) {
+        el.readOnly = false;
         el.focus({ preventScroll: true });
         if (selectAll) {
           el.select();
@@ -1479,25 +1490,31 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     onUploadAndCreateMediaCard
   });
 
-  // Zoom to mouse cursor (allowing natural scrolling inside docx/notes/textareas)
+  // Zoom to mouse cursor (allowing natural scrolling inside docx/notes/stickies/shapes/widgets)
   const handleWheel = (e: WheelEvent) => {
     const target = e.target as HTMLElement | null;
-    if (
-      target &&
-      !e.ctrlKey &&
-      !e.metaKey &&
-      target.closest('.scrollable-card-content, .node-file-reader-body, .node-inline-textarea, .node-card-content-view')
-    ) {
-      return;
+    const normDeltaX = normalizeWheelDelta(e.deltaX, e.deltaMode);
+    const normDeltaY = normalizeWheelDelta(e.deltaY, e.deltaMode);
+
+    if (target && !e.ctrlKey && !e.metaKey) {
+      const scrollEl = findScrollableCardElement(target, containerRef.current);
+      if (scrollEl && shouldCardOwnWheel(scrollEl, normDeltaX, normDeltaY)) {
+        if (target === scrollEl || scrollEl.contains(target)) {
+          // Native browser scrolling handles direct hits on overflowing card content
+          return;
+        }
+        // Fallback when wheel hits an overlay shield (e.g. .document-click-shield),
+        // card padding, or a viewer-mode card whose textarea disables pointer events
+        e.preventDefault();
+        applyScrollDelta(scrollEl, normDeltaX, normDeltaY, viewportRef.current.zoom || 1);
+        return;
+      }
     }
 
     e.preventDefault();
     hasUserNavigatedRef.current = true;
     if (!containerRef.current) return;
     const rect = containerRef.current.getBoundingClientRect();
-
-    const normDeltaX = normalizeWheelDelta(e.deltaX, e.deltaMode);
-    const normDeltaY = normalizeWheelDelta(e.deltaY, e.deltaMode);
 
     // Standard Miro / Figma Navigation:
     // 1. Pinch gesture or Ctrl/Cmd + Wheel = Zoom anchored at cursor
@@ -1526,9 +1543,9 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     }
   };
 
-  // Mobile / Touch gestures (UI passthrough, 1-finger pan/tap/node-drag, 2-finger simultaneous pan + pinch-zoom)
+  // Mobile / Touch gestures (UI passthrough, 1-finger pan/tap/node-drag/card-scroll, 2-finger simultaneous pan + pinch-zoom)
   const touchStateRef = useRef<{
-    mode: 'ignore' | 'pan' | 'node-drag' | 'pinch';
+    mode: 'ignore' | 'pan' | 'node-drag' | 'card-scroll' | 'pinch';
     initialDist: number | null;
     initialZoom: number;
     startX: number;
@@ -1539,6 +1556,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     dragNodeId: string | null;
     dragOriginX: number;
     dragOriginY: number;
+    scrollEl: HTMLElement | null;
   }>({
     mode: 'ignore',
     initialDist: null,
@@ -1550,21 +1568,30 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     moved: false,
     dragNodeId: null,
     dragOriginX: 0,
-    dragOriginY: 0
+    dragOriginY: 0,
+    scrollEl: null
   });
 
   const isTouchOnUiChrome = (target: EventTarget | null): boolean => {
     if (!(target instanceof HTMLElement)) return false;
     return Boolean(
       target.closest(
-        '.miro-board-bar, .miro-actions-bar, .miro-creation-dock-container, .miro-flyout-menu, .miro-flyout-panel, .floating-inspector-bar, .floating-draw-subbar, .canvas-bottom-right-hud, .modal-backdrop, .modal-overlay, .notes-slide-drawer, .palette-overlay, .magnetic-port, .resize-handle, button, input, textarea, select, a'
+        '.miro-board-bar, .miro-actions-bar, .miro-creation-dock-container, .miro-flyout-menu, .miro-flyout-panel, .floating-inspector-bar, .floating-draw-subbar, .canvas-bottom-right-hud, .modal-backdrop, .modal-overlay, .notes-slide-drawer, .palette-overlay, .magnetic-port, .resize-handle, button, input, select, a'
       )
     );
   };
 
   const handleTouchStart = (e: TouchEvent) => {
-    if (isTouchOnUiChrome(e.target)) {
+    const rawTarget = e.target instanceof HTMLElement ? e.target : null;
+    // Allow native interaction on actively-edited textareas or UI chrome
+    if (
+      isTouchOnUiChrome(e.target) ||
+      (rawTarget &&
+        rawTarget.tagName === 'TEXTAREA' &&
+        !(rawTarget as HTMLTextAreaElement).readOnly)
+    ) {
       touchStateRef.current.mode = 'ignore';
+      touchStateRef.current.scrollEl = null;
       return;
     }
 
@@ -1586,16 +1613,51 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         moved: true,
         dragNodeId: null,
         dragOriginX: 0,
-        dragOriginY: 0
+        dragOriginY: 0,
+        scrollEl: null
       };
       return;
     }
 
     if (e.touches.length === 1) {
       const touch = e.touches[0];
-      const targetEl = e.target instanceof HTMLElement ? e.target : null;
+      const targetEl = rawTarget;
       const nodeBox = targetEl?.closest('.board-node-box') as HTMLElement | null;
       const touchedNodeId = nodeBox?.getAttribute('data-node-id') || null;
+      const node = touchedNodeId ? nodeLookupRef.current.get(touchedNodeId) : undefined;
+
+      // Scrollable card priority: locked cards, viewer/read-only cards, already-selected cards,
+      // and dedicated scrollable bodies (notes, docs, tables, checklists, kanban, code)
+      if (nodeBox && activeToolRef.current !== 'hand') {
+        const scrollEl = findScrollableCardElement(targetEl, containerRef.current);
+        if (scrollEl && isElementScrollable(scrollEl).any) {
+          const isDedicatedScrollBody = Boolean(
+            targetEl?.closest(
+              '.scrollable-card-content, .note-card-content-view, .node-doc-page-container, .node-file-reader-body, .excel-grid-scroll-area, .node-table-wrapper, .code-textarea-editor'
+            )
+          );
+          const isNodeLockedOrReadOnly = Boolean(node?.locked) || isViewerMode.value || isBoardLockedReadOnly;
+          const isNodeAlreadySelected = nodeBox.classList.contains('selected');
+
+          if (isNodeLockedOrReadOnly || isNodeAlreadySelected || isDedicatedScrollBody) {
+            touchStateRef.current = {
+              mode: 'card-scroll',
+              initialDist: null,
+              initialZoom: targetViewportRef.current.zoom,
+              startX: touch.clientX,
+              startY: touch.clientY,
+              lastX: touch.clientX,
+              lastY: touch.clientY,
+              moved: false,
+              dragNodeId: touchedNodeId,
+              dragOriginX: 0,
+              dragOriginY: 0,
+              scrollEl
+            };
+            return;
+          }
+        }
+      }
 
       if (
         touchedNodeId &&
@@ -1603,7 +1665,6 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         !isBoardLockedReadOnly &&
         activeToolRef.current === 'select'
       ) {
-        const node = nodeLookupRef.current.get(touchedNodeId);
         if (node && !node.locked) {
           touchStateRef.current = {
             mode: 'node-drag',
@@ -1616,7 +1677,8 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
             moved: false,
             dragNodeId: touchedNodeId,
             dragOriginX: node.x,
-            dragOriginY: node.y
+            dragOriginY: node.y,
+            scrollEl: null
           };
           return;
         }
@@ -1625,6 +1687,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       // Let draw/eraser/line tools receive native pointer/mouse events if not panning
       if (!isViewerMode.value && (activeToolRef.current === 'draw' || activeToolRef.current === 'eraser' || activeToolRef.current === 'line')) {
         touchStateRef.current.mode = 'ignore';
+        touchStateRef.current.scrollEl = null;
         return;
       }
 
@@ -1640,7 +1703,8 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         moved: false,
         dragNodeId: null,
         dragOriginX: 0,
-        dragOriginY: 0
+        dragOriginY: 0,
+        scrollEl: null
       };
     }
   };
@@ -1674,6 +1738,20 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
 
         animateToViewport({ x: newX, y: newY, zoom: newZoom }, true);
       }
+      return;
+    }
+
+    if (e.touches.length === 1 && state.mode === 'card-scroll' && state.scrollEl) {
+      const touch = e.touches[0];
+      const dx = touch.clientX - state.lastX;
+      const dy = touch.clientY - state.lastY;
+      if (Math.hypot(touch.clientX - state.startX, touch.clientY - state.startY) > 4) {
+        state.moved = true;
+        if (e.cancelable) e.preventDefault();
+        applyScrollDelta(state.scrollEl, -dx, -dy, targetViewportRef.current.zoom || 1);
+      }
+      state.lastX = touch.clientX;
+      state.lastY = touch.clientY;
       return;
     }
 
@@ -1742,7 +1820,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
           setIsExportMenuOpen(false);
           setActiveFlyout('none');
         }
-      } else if (!state.moved && state.mode === 'node-drag' && state.dragNodeId) {
+      } else if (!state.moved && (state.mode === 'node-drag' || state.mode === 'card-scroll') && state.dragNodeId) {
         setSelectedNodeIds(new Set([state.dragNodeId]));
         setSelectedEdgeId(null);
       }
@@ -1750,10 +1828,12 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       state.mode = 'ignore';
       state.initialDist = null;
       state.dragNodeId = null;
+      state.scrollEl = null;
       state.moved = false;
     } else if (e.touches.length === 1 && state.mode === 'pinch') {
       state.mode = 'pan';
       state.initialDist = null;
+      state.scrollEl = null;
       state.lastX = e.touches[0].clientX;
       state.lastY = e.touches[0].clientY;
       state.moved = true;
@@ -6213,6 +6293,17 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
             isViewer: Boolean(isViewerMode.value)
           });
 
+          const allowTextareaPointer = shouldEnableTextareaPointerEvents({
+            isEditing: editingNodeId === node.id,
+            isLocked: Boolean(node.locked),
+            isViewer: Boolean(isViewerMode.value),
+            activeTool,
+            isSpacePressed,
+            isDragging: Boolean(dragState),
+            isResizing: Boolean(resizeState),
+            isPanning: Boolean(panState)
+          });
+
           return (
             <div
               key={node.id}
@@ -6231,9 +6322,16 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
               }}
               onMouseDown={(e) => handleNodePointerDown(node, e as any)}
               onDblClick={() => {
-                if (!isViewerMode.value) startEditingNode(node.id, false);
+                if (!isViewerMode.value && !node.locked) startEditingNode(node.id, false);
               }}
             >
+              {/* Subtle lock indicator for locked non-sticky nodes */}
+              {node.locked && node.type !== 'sticky' && (
+                <span class="node-lock-badge-corner" title={t('canvas.locked')}>
+                  <Icon name="lock" size={11} />
+                </span>
+              )}
+
               {/* 4 Magnetic Connector Ports (constant screen-space 24px outward clearance from outer border) */}
               {!isViewerMode.value && nodeLod.showPorts && (() => {
                 const nodeBorderWorld = node.type === 'shape' ? 0 : 2;
@@ -6565,7 +6663,9 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                           <div
                             class="node-doc-page-container scrollable-card-content"
                             onWheel={(e) => {
-                              if (!e.ctrlKey && !e.metaKey) e.stopPropagation();
+                              if (!e.ctrlKey && !e.metaKey && shouldCardOwnWheel(e.currentTarget, e.deltaX, e.deltaY)) {
+                                e.stopPropagation();
+                              }
                             }}
                             onMouseDown={(e) => e.stopPropagation()}
                           >
@@ -6629,7 +6729,9 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                                   class="excel-grid-scroll-area"
                                   style={{ flex: 1, overflow: 'auto', padding: '6px' }}
                                   onWheel={(e) => {
-                                    if (!e.ctrlKey && !e.metaKey) e.stopPropagation();
+                                    if (!e.ctrlKey && !e.metaKey && shouldCardOwnWheel(e.currentTarget, e.deltaX, e.deltaY)) {
+                                      e.stopPropagation();
+                                    }
                                   }}
                                 >
                                   <div
@@ -6821,7 +6923,15 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                               const matrix: string[][] = JSON.parse(node.extractedText);
                               if (Array.isArray(matrix) && matrix.length > 0 && Array.isArray(matrix[0])) {
                                 return (
-                                  <div class="node-table-wrapper" style={{ width: '100%', height: '100%', overflow: 'auto', background: '#161822', borderRadius: '0 0 8px 8px', padding: '6px' }}>
+                                  <div
+                                    class="node-table-wrapper scrollable-card-content"
+                                    style={{ width: '100%', height: '100%', overflow: 'auto', background: '#161822', borderRadius: '0 0 8px 8px', padding: '6px' }}
+                                    onWheel={(e) => {
+                                      if (!e.ctrlKey && !e.metaKey && shouldCardOwnWheel(e.currentTarget, e.deltaX, e.deltaY)) {
+                                        e.stopPropagation();
+                                      }
+                                    }}
+                                  >
                                     <div
                                       class="node-table-grid"
                                       style={{
@@ -6862,7 +6972,9 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                             <div
                               class="node-doc-page-container scrollable-card-content"
                               onWheel={(e) => {
-                                if (!e.ctrlKey && !e.metaKey) e.stopPropagation();
+                                if (!e.ctrlKey && !e.metaKey && shouldCardOwnWheel(e.currentTarget, e.deltaX, e.deltaY)) {
+                                  e.stopPropagation();
+                                }
                               }}
                               onMouseDown={(e) => e.stopPropagation()}
                             >
@@ -6929,7 +7041,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                       display: 'flex',
                       alignItems: (node.text && (node.text.includes('\n') || node.text.length > 36)) ? 'flex-start' : 'center',
                       justifyContent: 'center',
-                      pointerEvents: editingNodeId === node.id ? 'auto' : 'none',
+                      pointerEvents: allowTextareaPointer ? 'auto' : 'none',
                       overflow: 'hidden'
                     }}
                   >
@@ -6938,7 +7050,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                       class="node-inline-textarea shape-inline-textarea"
                       style={{
                         fontSize: `${node.fontSize || calculateAutoFontSize(node.text, node.w, node.h, 'shape')}px`,
-                        pointerEvents: editingNodeId === node.id ? 'auto' : 'none',
+                        pointerEvents: allowTextareaPointer ? 'auto' : 'none',
                         textAlign: (node.text && (node.text.includes('\n') || node.text.length > 36)) ? 'left' : 'center',
                         width: '100%',
                         height: '100%',
@@ -6949,16 +7061,71 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                       }}
                       rows={Math.min(8, Math.max(1, (node.text || '').split('\n').length))}
                       value={node.text}
+                      readOnly={Boolean(node.locked) || isViewerMode.value || editingNodeId !== node.id}
+                      tabIndex={editingNodeId === node.id ? 0 : -1}
                       placeholder={t('canvas.enter_text')}
                       onWheel={(e) => {
-                        if (!e.ctrlKey && !e.metaKey) e.stopPropagation();
+                        if (!e.ctrlKey && !e.metaKey && shouldCardOwnWheel(e.currentTarget, e.deltaX, e.deltaY)) {
+                          e.stopPropagation();
+                        }
                       }}
-                      onBlur={() => setEditingNodeId(null)}
+                      onBlur={() => {
+                        if (editingNodeId === node.id) setEditingNodeId(null);
+                      }}
                       onMouseDown={(e) => {
-                        if (editingNodeId === node.id) e.stopPropagation();
+                        if (editingNodeId === node.id) {
+                          e.stopPropagation();
+                          return;
+                        }
+                        if (e.button !== 0) return;
+                        const ta = e.currentTarget;
+                        const rect = ta.getBoundingClientRect();
+                        if (
+                          isPointerOnScrollbar({
+                            clientX: e.clientX,
+                            clientY: e.clientY,
+                            rectLeft: rect.left,
+                            rectTop: rect.top,
+                            rectWidth: rect.width,
+                            rectHeight: rect.height,
+                            offsetWidth: ta.offsetWidth,
+                            offsetHeight: ta.offsetHeight,
+                            clientWidth: ta.clientWidth,
+                            clientHeight: ta.clientHeight,
+                            scrollHeight: ta.scrollHeight,
+                            scrollWidth: ta.scrollWidth
+                          })
+                        ) {
+                          e.stopPropagation();
+                        } else {
+                          e.preventDefault();
+                        }
                       }}
                       onPointerDown={(e) => {
-                        if (editingNodeId === node.id) e.stopPropagation();
+                        if (editingNodeId === node.id) {
+                          e.stopPropagation();
+                          return;
+                        }
+                        const ta = e.currentTarget;
+                        const rect = ta.getBoundingClientRect();
+                        if (
+                          isPointerOnScrollbar({
+                            clientX: e.clientX,
+                            clientY: e.clientY,
+                            rectLeft: rect.left,
+                            rectTop: rect.top,
+                            rectWidth: rect.width,
+                            rectHeight: rect.height,
+                            offsetWidth: ta.offsetWidth,
+                            offsetHeight: ta.offsetHeight,
+                            clientWidth: ta.clientWidth,
+                            clientHeight: ta.clientHeight,
+                            scrollHeight: ta.scrollHeight,
+                            scrollWidth: ta.scrollWidth
+                          })
+                        ) {
+                          e.stopPropagation();
+                        }
                       }}
                       onClick={(e) => {
                         if (editingNodeId === node.id) e.stopPropagation();
@@ -6968,6 +7135,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                       }}
                       onFocus={() => setSelectedNodeIds((prev) => (prev.size > 1 && prev.has(node.id) ? prev : new Set([node.id])))}
                       onInput={(e) => {
+                        if (node.locked || isViewerMode.value) return;
                         const map = yNodes.get(node.id);
                         if (map) {
                           const target = e.target as HTMLTextAreaElement;
@@ -6975,6 +7143,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                         }
                       }}
                       onKeyDown={(e) => {
+                        if (editingNodeId !== node.id) return;
                         if (e.key === 'Tab' && !e.shiftKey) {
                           e.preventDefault();
                           chainNextSticky(node, 'right');
@@ -7855,21 +8024,76 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                   class="node-inline-textarea"
                   style={{
                     fontSize: `${node.fontSize || calculateAutoFontSize(node.text, node.w, node.h, node.type)}px`,
-                    pointerEvents: editingNodeId === node.id ? 'auto' : 'none',
+                    pointerEvents: allowTextareaPointer ? 'auto' : 'none',
                     color: isTextNode ? textNodeColorHex : undefined,
                     caretColor: isTextNode && !isDefaultColor ? textNodeColorHex : 'var(--accent, #38bdf8)'
                   }}
                   value={node.text}
+                  readOnly={Boolean(node.locked) || isViewerMode.value || editingNodeId !== node.id}
+                  tabIndex={editingNodeId === node.id ? 0 : -1}
                   placeholder={t('canvas.enter_text')}
                   onWheel={(e) => {
-                    if (!e.ctrlKey && !e.metaKey) e.stopPropagation();
+                    if (!e.ctrlKey && !e.metaKey && shouldCardOwnWheel(e.currentTarget, e.deltaX, e.deltaY)) {
+                      e.stopPropagation();
+                    }
                   }}
-                  onBlur={() => setEditingNodeId(null)}
+                  onBlur={() => {
+                    if (editingNodeId === node.id) setEditingNodeId(null);
+                  }}
                   onMouseDown={(e) => {
-                    if (editingNodeId === node.id) e.stopPropagation();
+                    if (editingNodeId === node.id) {
+                      e.stopPropagation();
+                      return;
+                    }
+                    if (e.button !== 0) return;
+                    const ta = e.currentTarget;
+                    const rect = ta.getBoundingClientRect();
+                    if (
+                      isPointerOnScrollbar({
+                        clientX: e.clientX,
+                        clientY: e.clientY,
+                        rectLeft: rect.left,
+                        rectTop: rect.top,
+                        rectWidth: rect.width,
+                        rectHeight: rect.height,
+                        offsetWidth: ta.offsetWidth,
+                        offsetHeight: ta.offsetHeight,
+                        clientWidth: ta.clientWidth,
+                        clientHeight: ta.clientHeight,
+                        scrollHeight: ta.scrollHeight,
+                        scrollWidth: ta.scrollWidth
+                      })
+                    ) {
+                      e.stopPropagation();
+                    } else {
+                      e.preventDefault();
+                    }
                   }}
                   onPointerDown={(e) => {
-                    if (editingNodeId === node.id) e.stopPropagation();
+                    if (editingNodeId === node.id) {
+                      e.stopPropagation();
+                      return;
+                    }
+                    const ta = e.currentTarget;
+                    const rect = ta.getBoundingClientRect();
+                    if (
+                      isPointerOnScrollbar({
+                        clientX: e.clientX,
+                        clientY: e.clientY,
+                        rectLeft: rect.left,
+                        rectTop: rect.top,
+                        rectWidth: rect.width,
+                        rectHeight: rect.height,
+                        offsetWidth: ta.offsetWidth,
+                        offsetHeight: ta.offsetHeight,
+                        clientWidth: ta.clientWidth,
+                        clientHeight: ta.clientHeight,
+                        scrollHeight: ta.scrollHeight,
+                        scrollWidth: ta.scrollWidth
+                      })
+                    ) {
+                      e.stopPropagation();
+                    }
                   }}
                   onClick={(e) => {
                     if (editingNodeId === node.id) e.stopPropagation();
@@ -7879,6 +8103,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                   }}
                   onFocus={() => setSelectedNodeIds((prev) => (prev.size > 1 && prev.has(node.id) ? prev : new Set([node.id])))}
                   onInput={(e) => {
+                    if (node.locked || isViewerMode.value) return;
                     const map = yNodes.get(node.id);
                     if (map) {
                       const target = e.target as HTMLTextAreaElement;
@@ -7886,6 +8111,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                     }
                   }}
                   onKeyDown={(e) => {
+                    if (editingNodeId !== node.id) return;
                     if (e.key === 'Tab' && !e.shiftKey) {
                       e.preventDefault();
                       chainNextSticky(node, 'right');

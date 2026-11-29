@@ -2093,6 +2093,7 @@ input:focus, select:focus, textarea:focus {
 
 .node-inline-textarea {
   flex: 1;
+  min-height: 0;
   width: 100%;
   max-height: 100%;
   box-sizing: border-box;
@@ -2107,8 +2108,25 @@ input:focus, select:focus, textarea:focus {
   line-height: 1.4;
   cursor: text;
   overflow-y: auto;
+  overscroll-behavior: contain;
   word-break: break-word;
   overflow-wrap: break-word;
+}
+
+.board-node-box:not(.editing):not(.locked) .node-inline-textarea {
+  cursor: move;
+}
+
+.board-node-box.locked .node-inline-textarea {
+  cursor: default;
+}
+
+.board-node-box.editing .node-inline-textarea {
+  cursor: text;
+}
+
+.scrollable-card-content {
+  overscroll-behavior: contain;
 }
 
 .type-text .node-inline-textarea {
@@ -3929,6 +3947,24 @@ input:focus, select:focus, textarea:focus {
   align-items: center;
   margin-left: 6px;
   color: #fbbf24;
+}
+
+.node-lock-badge-corner {
+  position: absolute;
+  top: -10px;
+  left: 10px;
+  z-index: 25;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(251, 191, 36, 0.55);
+  color: #fbbf24;
+  pointer-events: none;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
 }
 
 .board-node-box.locked {

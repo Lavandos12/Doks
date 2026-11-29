@@ -356,6 +356,14 @@ export function isEditableElement(el: Element | null | undefined): boolean {
     if (tag === 'INPUT' && ['button', 'submit', 'reset', 'checkbox', 'radio', 'range', 'color', 'file'].includes(inputType)) {
       return false;
     }
+    if ((tag === 'INPUT' || tag === 'TEXTAREA') && (el as HTMLInputElement | HTMLTextAreaElement).readOnly) {
+      const ta = el as HTMLInputElement | HTMLTextAreaElement;
+      const hasTextSelection =
+        typeof ta.selectionStart === 'number' &&
+        typeof ta.selectionEnd === 'number' &&
+        ta.selectionEnd > ta.selectionStart;
+      if (!hasTextSelection) return false;
+    }
     return true;
   }
   if ((el as HTMLElement).isContentEditable) return true;

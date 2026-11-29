@@ -9,7 +9,13 @@ export function isEditableElementFocused(): boolean {
   if (!active) return false;
 
   const tag = active.tagName.toLowerCase();
-  if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+  if (tag === 'input' || tag === 'textarea') {
+    if ((active as HTMLInputElement | HTMLTextAreaElement).readOnly) {
+      return false;
+    }
+    return true;
+  }
+  if (tag === 'select') {
     return true;
   }
 
