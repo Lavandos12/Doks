@@ -7,6 +7,8 @@ import {
   computeEdgeZoomMetrics,
   normalizeWheelDelta,
   shouldPromoteTransformLayer,
+  computeCrispTransform,
+  computeCanvasTextRendering,
   computeResizeSnapThreshold,
   computePinchAnchor
 } from '../../web/src/utils/canvasGraphics.js';
@@ -94,12 +96,33 @@ describe('v94 Graphics Engine: Selection Geometry, Zoom LOD & High-DPI Compositi
     expect(low.reconnectHandleRadius * 0.25).toBeCloseTo(6, 2); // 12px screen diameter
   });
 
-  it('drops GPU layer promotion above 105% zoom for crisp vector re-rasterization', () => {
+  it('drops GPU layer promotion whenever scaled away from 1:1 (both zoom-in and zoom-out) for crisp text rasterization', () => {
+    // Zoomed in: must drop promotion so 1x GPU texture is not upscaled blurrily
     expect(shouldPromoteTransformLayer(4.0, false, false, false)).toBe(false);
     expect(shouldPromoteTransformLayer(2.0, true, false, false)).toBe(false);
-    expect(shouldPromoteTransformLayer(2.0, false, true, false)).toBe(false);
-    expect(shouldPromoteTransformLayer(1.0, false, false, false)).toBe(true);
-    expect(shouldPromoteTransformLayer(0.5, false, false, false)).toBe(true);
+    expect(shouldPromoteTransformLayer(1.25, false, true, false)).toBe(false);
+
+    // Zoomed out: must drop promotion so 1x GPU texture is not bilinearly downsampled into jagged letters
+    expect(shouldPromoteTransformLayer(0.5, false, false, false)).toBe(false);
+    expect(shouldPromoteTransformLayer(0.45, true, false, false)).toBe(false);
+    expect(shouldPromoteTransformLayer(0.75, false, false, false, true)).toBe(false);
+
+    // Near 1:1 scale: promote only during active pan/drag/resize/animation, drop when settled
+    expect(shouldPromoteTransformLayer(1.0, false, false, false)).toBe(false);
+    expect(shouldPromoteTransformLayer(1.0, true, false, false)).toBe(true);
+    expect(shouldPromoteTransformLayer(1.0, false, true, false)).toBe(true);
+    expect(shouldPromoteTransformLayer(1.0, false, false, false, true)).toBe(true);
+  });
+
+  it('snaps settled transforms to device pixels and uses geometricPrecision text rendering when scaled', () => {
+    expect(computeCrispTransform(392.32, 260.56, 0.512, true, 1)).toBe('translate(392px, 261px) scale(0.512)');
+    expect(computeCrispTransform(392.32, 260.56, 0.512, true, 2)).toBe('translate(392.5px, 260.5px) scale(0.512)');
+    expect(computeCrispTransform(392.32, 260.56, 0.512, false, 1)).toBe('translate(392.32px, 260.56px) scale(0.512)');
+
+    expect(computeCanvasTextRendering(0.5)).toBe('geometricPrecision');
+    expect(computeCanvasTextRendering(0.35)).toBe('geometricPrecision');
+    expect(computeCanvasTextRendering(1.5)).toBe('geometricPrecision');
+    expect(computeCanvasTextRendering(1.0)).toBe('auto');
   });
 
   it('normalizes wheel deltas across pixel, line, and page modes and offsets pinch anchor', () => {
@@ -111,11 +134,13 @@ describe('v94 Graphics Engine: Selection Geometry, Zoom LOD & High-DPI Compositi
     expect(computeResizeSnapThreshold(4.0)).toBe(2);
   });
 
-  it('verifies CSS removes transform transition lag on resize handles and magnetic ports', () => {
+  it('verifies CSS removes transform transition lag on resize handles and magnetic ports and inherits text-rendering into controls', () => {
     const cssSrc = fs.readFileSync(path.join(process.cwd(), 'web/src/style.css'), 'utf8');
     const handleBlock = cssSrc.match(/\.resize-handle\s*\{([^}]+)\}/)?.[1] || '';
     const portBlock = cssSrc.match(/\.magnetic-port\s*\{([^}]+)\}/)?.[1] || '';
     expect(handleBlock).not.toContain('transition: transform');
     expect(portBlock).not.toContain('transform 0.15s');
+    expect(cssSrc).toContain('.board-transform-layer input');
+    expect(cssSrc).toContain('text-rendering: inherit;');
   });
 });

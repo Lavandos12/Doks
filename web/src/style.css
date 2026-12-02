@@ -1726,6 +1726,14 @@ input:focus, select:focus, textarea:focus {
   backface-visibility: hidden;
 }
 
+.board-transform-layer input,
+.board-transform-layer textarea,
+.board-transform-layer button,
+.board-transform-layer select {
+  text-rendering: inherit;
+  -webkit-font-smoothing: inherit;
+}
+
 /* SVG Connection Layer */
 .canvas-svg-layer {
   position: absolute;

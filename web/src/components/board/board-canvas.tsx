@@ -70,6 +70,8 @@ import {
   computeNodeOverlayLod,
   normalizeWheelDelta,
   shouldPromoteTransformLayer,
+  computeCrispTransform,
+  computeCanvasTextRendering,
   computeResizeSnapThreshold,
   computePinchAnchor
 } from '../../utils/canvasGraphics.js';
@@ -4111,6 +4113,10 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     if (rafIdRef.current !== null) {
       cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = null;
+      if (viewportAnimatingRef.current) {
+        viewportAnimatingRef.current = false;
+        setIsViewportAnimating(false);
+      }
     }
     targetViewportRef.current = viewportRef.current;
     hasUserNavigatedRef.current = true;
@@ -4226,6 +4232,10 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     if (rafIdRef.current !== null) {
       cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = null;
+      if (viewportAnimatingRef.current) {
+        viewportAnimatingRef.current = false;
+        setIsViewportAnimating(false);
+      }
     }
     targetViewportRef.current = viewportRef.current;
     hasUserNavigatedRef.current = true;
@@ -4483,12 +4493,23 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
   };
 
   const canvasInvZoom = computeInverseZoom(viewport.zoom);
+  const isViewportSettled = !isViewportAnimating && !panState;
   const shouldPromoteCanvasLayer = shouldPromoteTransformLayer(
     viewport.zoom,
     isViewportAnimating,
     Boolean(dragState),
-    Boolean(resizeState)
+    Boolean(resizeState),
+    Boolean(panState)
   );
+  const canvasDpr = typeof window !== 'undefined' && window.devicePixelRatio ? window.devicePixelRatio : 1;
+  const canvasTransform = computeCrispTransform(
+    viewport.x,
+    viewport.y,
+    viewport.zoom,
+    isViewportSettled,
+    canvasDpr
+  );
+  const canvasTextRendering = computeCanvasTextRendering(viewport.zoom);
 
   return (
     <div
@@ -5975,10 +5996,11 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       <div
         class="board-transform-layer"
         style={{
-          transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.zoom})`,
+          transform: canvasTransform,
           transformOrigin: '0 0',
           willChange: shouldPromoteCanvasLayer ? 'transform' : 'auto',
           backfaceVisibility: shouldPromoteCanvasLayer ? 'hidden' : 'visible',
+          textRendering: canvasTextRendering,
           ['--canvas-zoom' as any]: String(viewport.zoom),
           ['--inv-zoom' as any]: String(canvasInvZoom)
         }}

@@ -120,18 +120,56 @@ export function normalizeWheelDelta(delta: number, deltaMode: number): number {
 
 /**
  * Determines whether `.board-transform-layer` should stay GPU-promoted (`will-change: transform`).
- * Keeping `will-change: transform` active while settled above 105% zoom causes Blink/WebKit
- * to upscale a 1x cached texture bitmap (blurry text, borders, and SVG arrows).
- * Dropping promotion when settled at >105% zoom triggers crisp native vector re-rasterization.
+ * Keeping `will-change: transform` and `backface-visibility: hidden` active whenever scaled
+ * away from 1:1 (`zoom < 0.98` or `zoom > 1.02`) pins Blink/WebKit/Skia to a 1x cached texture:
+ * - Above 102% zoom: GPU upscaling blurs text, borders, and SVG paths.
+ * - Below 98% zoom: single-tap GPU bilinear downsampling drops 1px glyph stems and pixelates text.
+ * Dropping GPU layer promotion whenever scaled forces crisp native vector re-rasterization at
+ * the exact `zoom * devicePixelRatio` resolution.
  */
 export function shouldPromoteTransformLayer(
   zoom: number,
   isViewportAnimating: boolean,
   isDragging: boolean,
-  isResizing: boolean
+  isResizing: boolean,
+  isPanning = false
 ): boolean {
-  if (zoom > 1.05) return false;
-  return isViewportAnimating || isDragging || isResizing || zoom <= 1.05;
+  if (!Number.isFinite(zoom)) return false;
+  const isNearNativeScale = zoom >= 0.98 && zoom <= 1.02;
+  if (!isNearNativeScale) return false;
+  return isViewportAnimating || isDragging || isResizing || isPanning;
+}
+
+/**
+ * Computes the CSS transform string for `.board-transform-layer`, snapping translation
+ * coordinates to the physical device pixel grid when settled so horizontal/vertical
+ * text strokes and 1px borders never smear across fractional pixels.
+ */
+export function computeCrispTransform(
+  x: number,
+  y: number,
+  zoom: number,
+  isSettled: boolean,
+  dpr = 1
+): string {
+  const safeZoom = Number.isFinite(zoom) ? Math.max(0.01, zoom) : 1;
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  const safeX = Number.isFinite(x) ? x : 0;
+  const safeY = Number.isFinite(y) ? y : 0;
+  const tx = isSettled ? Math.round(safeX * safeDpr) / safeDpr : safeX;
+  const ty = isSettled ? Math.round(safeY * safeDpr) / safeDpr : safeY;
+  return `translate(${tx}px, ${ty}px) scale(${safeZoom})`;
+}
+
+/**
+ * Selects CSS `text-rendering` mode based on canvas zoom:
+ * - Scaled (`zoom < 0.98` or `zoom > 1.02`): `geometricPrecision` disables pre-scale integer
+ *   hinting so FreeType/DirectWrite/Skia render smooth, evenly-weighted vector glyphs.
+ * - Native 1:1 (`0.98 <= zoom <= 1.02`): `auto` preserves crisp native pixel hinting.
+ */
+export function computeCanvasTextRendering(zoom: number): 'geometricPrecision' | 'auto' {
+  if (!Number.isFinite(zoom)) return 'auto';
+  return zoom < 0.98 || zoom > 1.02 ? 'geometricPrecision' : 'auto';
 }
 
 /**
