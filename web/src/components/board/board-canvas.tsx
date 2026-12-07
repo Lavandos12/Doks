@@ -83,6 +83,17 @@ import {
   findScrollableCardElement,
   applyScrollDelta
 } from '../../utils/canvasScroll.js';
+import { PdfDocumentViewer } from './pdf-document-viewer.js';
+import {
+  buildPdfIframeUrl,
+  classifyDocumentKind,
+  computeDocSheetLayout,
+  formatCodeLanguageLabel,
+  getFileExtension,
+  isExtractableDocumentFile,
+  parseWorkbookFromExtractedText,
+  resolvePdfSourceUrl
+} from '../../utils/documentViewer.js';
 import { useCanvasDropZone } from '../../hooks/useCanvasDropZone.js';
 import { seedDefaultBoard } from './board-seed.js';
 import { Icon, type IconName } from '../Icons.js';
@@ -812,6 +823,12 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
   // Bottom-right minimap toggle
   const [showMinimap, setShowMinimap] = useState(false);
 
+  // Per-PDF viewer mode (default: crisp PDF.js canvas pages; optional fallback to native browser iframe)
+  const [pdfNativeModeMap, setPdfNativeModeMap] = useState<Record<string, boolean>>({});
+  // Track attachment hashes whose /content fetch already completed with empty text so UI never spins forever
+  const fetchedContentHashesRef = useRef<Set<string>>(new Set());
+  const [settledEmptyHashes, setSettledEmptyHashes] = useState<Record<string, boolean>>({});
+
   // Quick connect drop menu on empty canvas
   const [quickConnect, setQuickConnect] = useState<QuickConnectState | null>(null);
 
@@ -1307,12 +1324,18 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
   // Auto-fetch extracted text for document cards missing text
   useEffect(() => {
     for (const node of nodesList) {
+      const matchesLegacyDoc = Boolean(
+        (node.fileName || '').match(/\.(docx?|xlsx?|txt|md|csv|tsv|json|js|ts|py|html|css|pdf|rtf|odt|ods)$/i)
+      );
       if (
         node.fileHash &&
         !node.extractedText &&
-        (node.fileName || '').match(/\.(docx?|xlsx?|txt|md|csv|tsv|json|js|ts|py|html|css|pdf|rtf|odt|ods)$/i)
+        !fetchedContentHashesRef.current.has(node.fileHash) &&
+        (matchesLegacyDoc || isExtractableDocumentFile(node.fileName))
       ) {
-        api.fetch(`/api/attachments/${node.fileHash}/content`)
+        const targetHash = node.fileHash;
+        fetchedContentHashesRef.current.add(targetHash);
+        api.fetch(`/api/attachments/${targetHash}/content`)
           .then((res) => (res.ok ? res.json() : null))
           .then((data) => {
             if (data?.extractedText) {
@@ -1353,9 +1376,13 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                   }
                 }, CANVAS_UNDO_ORIGIN);
               }
+            } else {
+              setSettledEmptyHashes((prev) => (prev[targetHash] ? prev : { ...prev, [targetHash]: true }));
             }
           })
-          .catch(() => {});
+          .catch(() => {
+            setSettledEmptyHashes((prev) => (prev[targetHash] ? prev : { ...prev, [targetHash]: true }));
+          });
       }
     }
   }, [nodesList, yNodes, boardDoc]);
@@ -3109,12 +3136,12 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       } else if (/\.(xlsx?|xls|ods)$/i.test(fileName)) {
         w = 640;
         h = 480;
-      } else if (/\.(md|markdown|txt|rtf|odt)$/i.test(fileName) || hasTextPreview) {
+      } else if (/\.(md|markdown|txt|rtf|odt|pptx?|odp)$/i.test(fileName) || hasTextPreview) {
         w = 420;
         h = 540;
       } else {
-        w = 240;
-        h = 130;
+        w = 280;
+        h = 180;
       }
 
       boardDoc.transact(() => {
@@ -6505,9 +6532,15 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                       </div>
                     );
                   }
-                  const isPdf = (node.fileName || '').toLowerCase().endsWith('.pdf');
-                  const DOC_BASE_WIDTH = 620;
-                  const scale = Math.max(0.2, node.w / DOC_BASE_WIDTH);
+                  const inferredMime = (node.fileDataUrl || '').startsWith('data:application/pdf') ? 'application/pdf' : undefined;
+                  const isPdf = (node.fileName || '').toLowerCase().endsWith('.pdf') || inferredMime === 'application/pdf';
+                  const docSheetLayout = computeDocSheetLayout(node.w);
+                  const parsedWorkbook = parseWorkbookFromExtractedText(node.extractedText);
+                  const docKind = classifyDocumentKind(node.fileName, inferredMime, node.extractedText);
+                  const fileExtBadge = getFileExtension(node.fileName).toUpperCase();
+                  const pdfPrimaryUrl = resolvePdfSourceUrl(node.fileDataUrl, node.fileHash);
+                  const pdfFallbackDataUrl = getSafeAttachmentUrl(node.fileDataUrl, node.fileHash);
+                  const useNativePdfViewer = Boolean(pdfNativeModeMap[node.id]);
 
                   const convertToNote = (e: MouseEvent) => {
                     e.stopPropagation();
@@ -6522,16 +6555,12 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                     showToast(`${t('toast.note_created')}: "${noteTitle}"`);
                   };
 
-                  
-
-                  const isSpreadsheetCard = Boolean(
-                    (node.fileName || '').match(/\.(xlsx?|xls|csv|tsv|ods)$/i) ||
-                    (node.extractedText && (node.extractedText.includes('"sheets"') || node.extractedText.trim().startsWith('[[')))
-                  );
+                  const isSpreadsheetCard = Boolean(parsedWorkbook);
 
                   return (
                     <div
                       class="node-file-wrapper miro-document-card"
+                      data-doc-kind={docKind}
                       style={{
                         position: 'relative',
                         width: '100%',
@@ -6545,7 +6574,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                       }}
                       onMouseDown={(e) => handleNodePointerDown(node, e as any)}
                     >
-                      {!isSelected && (
+                      {!isSelected && !node.locked && (
                         <div
                           class="document-click-shield"
                           style={{
@@ -6564,12 +6593,26 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                       )}
                       <div class="node-file-header" onMouseDown={(e) => handleNodePointerDown(node, e as any)}>
                         <div class="node-file-title-group">
-                          <Icon name="file-text" size={16} />
+                          <Icon name={isSpreadsheetCard ? 'table' : 'file-text'} size={16} />
                           <span class="node-file-name" title={node.fileName || node.text}>
                             {node.fileName || node.text}
                           </span>
+                          {fileExtBadge && <span class="node-file-badge">{fileExtBadge}</span>}
                         </div>
                         <div class="node-file-actions" onMouseDown={(e) => e.stopPropagation()}>
+                          {isPdf && pdfPrimaryUrl && (
+                            <button
+                              type="button"
+                              class={`node-file-btn ${useNativePdfViewer ? 'active' : ''}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPdfNativeModeMap((prev) => ({ ...prev, [node.id]: !prev[node.id] }));
+                              }}
+                              title={useNativePdfViewer ? 'Switch to crisp page reader' : 'Switch to browser PDF viewer'}
+                            >
+                              <span>{useNativePdfViewer ? 'Pages' : 'Native'}</span>
+                            </button>
+                          )}
                           {/* In-place edit toggle for spreadsheet cards without split-screen JSON dump */}
                           {isSpreadsheetCard ? (
                             <button
@@ -6586,7 +6629,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                               <span>{isEditingGrid[node.id] ? 'Done' : t('notes.edit')}</span>
                             </button>
                           ) : (
-                            node.extractedText && (
+                            node.extractedText && !isPdf && (
                               <button
                                 type="button"
                                 class="node-file-btn"
@@ -6605,10 +6648,9 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                               onClick={(e) => {
                                 e.stopPropagation();
                                 try {
-                                  const parsed = JSON.parse(node.extractedText || '{}');
                                   const sIdx = workbookSheetMap[node.id] || 0;
-                                  const sheet = parsed?.sheets?.[sIdx] || parsed?.sheets?.[0];
-                                  const matrixData = sheet?.data || (Array.isArray(parsed) ? parsed : []);
+                                  const sheet = parsedWorkbook?.sheets?.[sIdx] || parsedWorkbook?.sheets?.[0];
+                                  const matrixData = sheet?.data || [];
                                   if (matrixData.length > 0) {
                                     const csvContent = matrixData.map((row: string[]) => row.map((c: string) => `"${(c || '').replace(/"/g, '""')}"`).join(',')).join('\n');
                                     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -6649,38 +6691,70 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                       </div>
 
                       {isPdf ? (
-                        getSafeAttachmentUrl(node.fileDataUrl, node.fileHash) ? (
-                          <div style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden' }}>
-                            {!isSelected && (
-                              <div
-                                class="pdf-card-select-shield"
+                        pdfPrimaryUrl ? (
+                          useNativePdfViewer ? (
+                            <div style={{ position: 'relative', flex: '1 1 0', minHeight: 0, width: '100%', height: '100%', overflow: 'hidden' }}>
+                              {!isSelected && !node.locked && (
+                                <div
+                                  class="pdf-card-select-shield"
+                                  style={{
+                                    position: 'absolute',
+                                    inset: 0,
+                                    zIndex: 10,
+                                    cursor: 'move',
+                                    background: 'transparent'
+                                  }}
+                                  onMouseDown={(e) => handleNodePointerDown(node, e as any)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setSelectedNodeIds(new Set([node.id]));
+                                  }}
+                                />
+                              )}
+                              <iframe
+                                src={buildPdfIframeUrl(pdfPrimaryUrl)}
+                                class="node-file-pdf-iframe"
+                                title={node.fileName || 'PDF'}
                                 style={{
-                                  position: 'absolute',
-                                  inset: 0,
-                                  zIndex: 10,
-                                  cursor: 'move',
-                                  background: 'transparent'
-                                }}
-                                onMouseDown={(e) => handleNodePointerDown(node, e as any)}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setSelectedNodeIds(new Set([node.id]));
+                                  width: '100%',
+                                  height: '100%',
+                                  border: 'none',
+                                  background: '#ffffff',
+                                  pointerEvents: (!isSelected || dragState || resizeState || panState || isSpacePressed || activeTool === 'hand') ? 'none' : 'auto'
                                 }}
                               />
-                            )}
-                            <iframe
-                              src={getSafeAttachmentUrl(node.fileDataUrl, node.fileHash)}
-                              class="node-file-pdf-iframe"
-                              title={node.fileName || 'PDF'}
-                              style={{
-                                width: '100%',
-                                height: '100%',
-                                border: 'none',
-                                background: '#ffffff',
-                                pointerEvents: (!isSelected || dragState || resizeState || panState || isSpacePressed || activeTool === 'hand') ? 'none' : 'auto'
-                              }}
-                            />
-                          </div>
+                            </div>
+                          ) : (
+                            <div style={{ position: 'relative', flex: '1 1 0', minHeight: 0, width: '100%', height: '100%', overflow: 'hidden' }}>
+                              {!isSelected && !node.locked && (
+                                <div
+                                  class="pdf-card-select-shield"
+                                  style={{
+                                    position: 'absolute',
+                                    inset: 0,
+                                    zIndex: 10,
+                                    cursor: 'move',
+                                    background: 'transparent'
+                                  }}
+                                  onMouseDown={(e) => handleNodePointerDown(node, e as any)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setSelectedNodeIds(new Set([node.id]));
+                                  }}
+                                />
+                              )}
+                              <PdfDocumentViewer
+                                src={pdfPrimaryUrl}
+                                fallbackSrc={pdfFallbackDataUrl}
+                                title={node.fileName || 'PDF'}
+                                cardWidth={node.w}
+                                onWheelCheck={shouldCardOwnWheel}
+                                onLoadError={() => {
+                                  setPdfNativeModeMap((prev) => ({ ...prev, [node.id]: true }));
+                                }}
+                              />
+                            </div>
+                          )
                         ) : (
                           <div
                             class="node-doc-page-container scrollable-card-content"
@@ -6694,9 +6768,9 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                             <div
                               class="node-doc-sheet"
                               style={{
-                                width: `${DOC_BASE_WIDTH}px`,
-                                transform: `scale(${scale})`,
-                                transformOrigin: 'top left'
+                                fontSize: `${docSheetLayout.fontSizePx}px`,
+                                lineHeight: docSheetLayout.lineHeight,
+                                padding: `${docSheetLayout.padY}px ${docSheetLayout.padX}px`
                               }}
                             >
                               <MarkdownPreview content={node.extractedText || t('canvas.extracting_pdf')} />
@@ -6705,25 +6779,6 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                         )
                       ) : (
                         (() => {
-                          let parsedWorkbook: { sheets: { name: string; data: string[][] }[] } | null = null;
-                          if (node.extractedText && node.extractedText.includes('"sheets"')) {
-                            try {
-                              const parsed = JSON.parse(node.extractedText);
-                              if (parsed && Array.isArray(parsed.sheets) && parsed.sheets.length > 0) {
-                                parsedWorkbook = parsed;
-                              }
-                            } catch {}
-                          } else if (node.extractedText && node.extractedText.trim().startsWith('[[')) {
-                            try {
-                              const rawMatrix = JSON.parse(node.extractedText);
-                              if (Array.isArray(rawMatrix) && rawMatrix.length > 0 && Array.isArray(rawMatrix[0])) {
-                                parsedWorkbook = {
-                                  sheets: [{ name: 'Sheet 1', data: rawMatrix }]
-                                };
-                              }
-                            } catch {}
-                          }
-
                           if (parsedWorkbook) {
                             const activeIdx = workbookSheetMap[node.id] || 0;
                             const currentSheet = parsedWorkbook.sheets[activeIdx] || parsedWorkbook.sheets[0];
@@ -6940,56 +6995,92 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                             );
                           }
 
-                          if (node.extractedText && node.extractedText.trim().startsWith('[[')) {
-                            try {
-                              const matrix: string[][] = JSON.parse(node.extractedText);
-                              if (Array.isArray(matrix) && matrix.length > 0 && Array.isArray(matrix[0])) {
-                                return (
-                                  <div
-                                    class="node-table-wrapper scrollable-card-content"
-                                    style={{ width: '100%', height: '100%', overflow: 'auto', background: '#161822', borderRadius: '0 0 8px 8px', padding: '6px' }}
-                                    onWheel={(e) => {
-                                      if (!e.ctrlKey && !e.metaKey && shouldCardOwnWheel(e.currentTarget, e.deltaX, e.deltaY)) {
-                                        e.stopPropagation();
-                                      }
-                                    }}
+                          const hasText = Boolean(node.extractedText && node.extractedText.trim().length > 0);
+                          const isStillExtracting = Boolean(
+                            !hasText &&
+                            node.fileHash &&
+                            isExtractableDocumentFile(node.fileName) &&
+                            !settledEmptyHashes[node.fileHash]
+                          );
+
+                          if (!hasText && (docKind === 'binary' || !isStillExtracting)) {
+                            return (
+                              <div
+                                class="node-binary-preview"
+                                onMouseDown={(e) => e.stopPropagation()}
+                              >
+                                <div class="node-binary-icon-box">
+                                  <Icon name="file-text" size={22} />
+                                </div>
+                                <div class="node-binary-meta">
+                                  {fileExtBadge ? `${fileExtBadge} file` : 'Attachment'} &bull; Preview unavailable
+                                </div>
+                                {safeMediaUrl && (
+                                  <a
+                                    href={safeMediaUrl}
+                                    download={node.fileName || 'file'}
+                                    class="node-binary-download-btn"
+                                    target="_blank"
+                                    rel="noopener noreferrer"
                                   >
-                                    <div
-                                      class="node-table-grid"
-                                      style={{
-                                        gridTemplateColumns: `repeat(${matrix[0].length}, minmax(110px, 1fr))`,
-                                        gridAutoRows: '32px',
-                                        alignContent: 'start',
-                                        flex: 1
-                                      }}
-                                    >
-                                      {matrix.map((row, rIdx) =>
-                                        row.map((cell, cIdx) => (
-                                          <div
-                                            key={`${rIdx}-${cIdx}`}
-                                            class="node-table-cell"
-                                            style={{
-                                              background: rIdx === 0 ? 'rgba(255, 255, 255, 0.08)' : '#181b26',
-                                              fontWeight: rIdx === 0 ? 600 : 400,
-                                              color: rIdx === 0 ? '#f1f5f9' : '#cbd5e1',
-                                              padding: '4px 8px',
-                                              fontSize: '12px',
-                                              overflow: 'hidden',
-                                              textOverflow: 'ellipsis',
-                                              whiteSpace: 'nowrap'
-                                            }}
-                                            title={cell}
-                                          >
-                                            {cell || '\u00A0'}
-                                          </div>
-                                        ))
-                                      )}
-                                    </div>
-                                  </div>
-                                );
-                              }
-                            } catch {}
+                                    <Icon name="download" size={13} />
+                                    <span>{t('common.download')}</span>
+                                  </a>
+                                )}
+                              </div>
+                            );
                           }
+
+                          if (docKind === 'code' && hasText) {
+                            const codeLines = (node.extractedText || '').replace(/\r\n/g, '\n').split('\n');
+                            return (
+                              <div
+                                class="node-code-doc-container scrollable-card-content"
+                                data-code-lang={formatCodeLanguageLabel(node.fileName)}
+                                onWheel={(e) => {
+                                  if (!e.ctrlKey && !e.metaKey && shouldCardOwnWheel(e.currentTarget, e.deltaX, e.deltaY)) {
+                                    e.stopPropagation();
+                                  }
+                                }}
+                                onMouseDown={(e) => e.stopPropagation()}
+                              >
+                                <div class="node-code-doc-table">
+                                  {codeLines.map((lineText, lIdx) => (
+                                    <div key={lIdx} class="node-code-doc-row">
+                                      <span class="node-code-line-num" aria-hidden="true">{lIdx + 1}</span>
+                                      <span class="node-code-line-text">{lineText || ' '}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            );
+                          }
+
+                          if (docKind === 'plaintext' && hasText) {
+                            return (
+                              <div
+                                class="node-doc-page-container scrollable-card-content"
+                                onWheel={(e) => {
+                                  if (!e.ctrlKey && !e.metaKey && shouldCardOwnWheel(e.currentTarget, e.deltaX, e.deltaY)) {
+                                    e.stopPropagation();
+                                  }
+                                }}
+                                onMouseDown={(e) => e.stopPropagation()}
+                              >
+                                <pre
+                                  class="node-doc-sheet node-plaintext-sheet"
+                                  style={{
+                                    fontSize: `${docSheetLayout.fontSizePx}px`,
+                                    lineHeight: docSheetLayout.lineHeight,
+                                    padding: `${docSheetLayout.padY}px ${docSheetLayout.padX}px`
+                                  }}
+                                >
+                                  {node.extractedText}
+                                </pre>
+                              </div>
+                            );
+                          }
+
                           return (
                             <div
                               class="node-doc-page-container scrollable-card-content"
@@ -7003,9 +7094,9 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                               <div
                                 class="node-doc-sheet"
                                 style={{
-                                  width: `${DOC_BASE_WIDTH}px`,
-                                  transform: `scale(${scale})`,
-                                  transformOrigin: 'top left'
+                                  fontSize: `${docSheetLayout.fontSizePx}px`,
+                                  lineHeight: docSheetLayout.lineHeight,
+                                  padding: `${docSheetLayout.padY}px ${docSheetLayout.padX}px`
                                 }}
                               >
                                 <MarkdownPreview content={node.extractedText || t('canvas.extracting_doc')} />

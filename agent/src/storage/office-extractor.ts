@@ -403,21 +403,191 @@ export function extractMatrixFromCsv(buf: Buffer): string {
 }
 
 export function extractTextFromPptx(buf: Buffer): string {
-  const slideXmls = readZipEntry(buf, (name) => name.startsWith('ppt/slides/slide'));
-  return slideXmls.map((xml, idx) => `[Slide ${idx + 1}]\n${cleanXmlText(xml)}`).join('\n\n');
+  const entries = readZipEntriesMap(buf, (name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name));
+  const sortedSlides = Array.from(entries.entries())
+    .map(([name, xml]) => {
+      const m = name.match(/slide(\d+)\.xml$/i);
+      return { num: m ? parseInt(m[1], 10) : 0, xml };
+    })
+    .sort((a, b) => a.num - b.num);
+
+  return sortedSlides
+    .map((slide, idx) => {
+      const body = cleanXmlText(slide.xml);
+      return body ? `## Slide ${slide.num || idx + 1}\n\n${body}` : '';
+    })
+    .filter(Boolean)
+    .join('\n\n---\n\n');
 }
 
+// Windows-1251 byte (0x80..0xFF) to Unicode lookup table for Cyrillic RTF documents
+const CP1251_HIGH_TABLE: number[] = [
+  0x0402, 0x0403, 0x201a, 0x0453, 0x201e, 0x2026, 0x2020, 0x2021,
+  0x20ac, 0x2030, 0x0409, 0x2039, 0x040a, 0x040c, 0x040b, 0x040f,
+  0x0452, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+  0x0020, 0x2122, 0x0459, 0x203a, 0x045a, 0x045c, 0x045b, 0x045f,
+  0x00a0, 0x040e, 0x045e, 0x0408, 0x00a4, 0x0490, 0x00a6, 0x00a7,
+  0x0401, 0x00a9, 0x0404, 0x00ab, 0x00ac, 0x00ad, 0x00ae, 0x0407,
+  0x00b0, 0x00b1, 0x0406, 0x0456, 0x0491, 0x00b5, 0x00b6, 0x00b7,
+  0x0451, 0x2116, 0x0454, 0x00bb, 0x0458, 0x0405, 0x0455, 0x0457,
+  0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417,
+  0x0418, 0x0419, 0x041a, 0x041b, 0x041c, 0x041d, 0x041e, 0x041f,
+  0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427,
+  0x0428, 0x0429, 0x042a, 0x042b, 0x042c, 0x042d, 0x042e, 0x042f,
+  0x0430, 0x0431, 0x0432, 0x0433, 0x0434, 0x0435, 0x0436, 0x0437,
+  0x0438, 0x0439, 0x043a, 0x043b, 0x043c, 0x043d, 0x043e, 0x043f,
+  0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447,
+  0x0448, 0x0449, 0x044a, 0x044b, 0x044c, 0x044d, 0x044e, 0x044f
+];
+
+function decodeRtfHexByte(byteVal: number, isCyrillic: boolean): string {
+  if (byteVal < 0x80) return String.fromCharCode(byteVal);
+  if (isCyrillic) {
+    return String.fromCharCode(CP1251_HIGH_TABLE[byteVal - 0x80] ?? byteVal);
+  }
+  return String.fromCharCode(byteVal);
+}
+
+const RTF_SKIP_DESTINATIONS = new Set([
+  'fonttbl', 'colortbl', 'stylesheet', 'info', 'pict', 'object', 'datafield',
+  'fldinst', 'header', 'footer', 'headerl', 'headerr', 'headerf',
+  'footerl', 'footerr', 'footerf', 'listtable', 'listoverridetable',
+  'revtbl', 'rsidtbl', 'mmathPr', 'generator', 'xmlnstbl', 'themedata',
+  'colorschememapping', 'latentstyles', 'datastore', 'pnseclvl'
+]);
+
 export function extractTextFromRtf(buf: Buffer): string {
-  const str = buf.toString('utf8');
-  return str
-    .replace(/\\par[d]?\b/g, '\n')
-    .replace(/\\tab\b/g, '\t')
-    .replace(/\\[a-z0-9\-]+\b/gi, '')
-    .replace(/[{}]/g, '')
+  const str = buf.toString('latin1');
+  const isCyrillic = /\\ansicpg1251\b|\\fcharset204\b/i.test(str);
+
+  let out = '';
+  let i = 0;
+  let ucCount = 1;
+  const stack: { skip: boolean; uc: number }[] = [];
+  let skipCurrent = false;
+
+  while (i < str.length) {
+    const ch = str[i];
+    if (ch === '{') {
+      stack.push({ skip: skipCurrent, uc: ucCount });
+      i++;
+      // Check if group immediately starts with \* or a known non-text destination
+      if (str[i] === '\\' && str[i + 1] === '*') {
+        skipCurrent = true;
+        i += 2;
+      }
+      continue;
+    }
+    if (ch === '}') {
+      const prev = stack.pop();
+      skipCurrent = prev ? prev.skip : false;
+      ucCount = prev ? prev.uc : 1;
+      i++;
+      continue;
+    }
+    if (ch === '\r' || ch === '\n') {
+      i++;
+      continue;
+    }
+    if (ch === '\\') {
+      const next = str[i + 1];
+      if (!next) break;
+
+      if (next === '\\' || next === '{' || next === '}') {
+        if (!skipCurrent) out += next;
+        i += 2;
+        continue;
+      }
+      if (next === '~') {
+        if (!skipCurrent) out += ' ';
+        i += 2;
+        continue;
+      }
+      if (next === '_' || next === '-') {
+        if (!skipCurrent) out += '-';
+        i += 2;
+        continue;
+      }
+      if (next === "'") {
+        const hex = str.slice(i + 2, i + 4);
+        if (/^[0-9a-f]{2}$/i.test(hex)) {
+          if (!skipCurrent) {
+            out += decodeRtfHexByte(parseInt(hex, 16), isCyrillic);
+          }
+          i += 4;
+          continue;
+        }
+        i += 2;
+        continue;
+      }
+      if (next === '\r' || next === '\n') {
+        if (!skipCurrent) out += '\n';
+        i += 2;
+        continue;
+      }
+
+      // Control word: \[a-z]+(-?\d+)?[ ]?
+      const match = str.slice(i + 1).match(/^([a-zA-Z]+)(-?\d+)? ?/);
+      if (match) {
+        const word = match[1];
+        const param = match[2] !== undefined ? parseInt(match[2], 10) : undefined;
+        i += 1 + match[0].length;
+
+        if (RTF_SKIP_DESTINATIONS.has(word)) {
+          skipCurrent = true;
+          continue;
+        }
+        if (word === 'uc' && param !== undefined && param >= 0) {
+          ucCount = param;
+          continue;
+        }
+        if (word === 'u' && param !== undefined) {
+          if (!skipCurrent) {
+            const codePoint = param < 0 ? param + 65536 : param;
+            out += String.fromCharCode(codePoint);
+          }
+          // Skip ucCount replacement characters following \uN
+          let skipped = 0;
+          while (skipped < ucCount && i < str.length) {
+            if (str[i] === '\\' && str[i + 1] === "'") {
+              i += 4;
+            } else if (str[i] === '{' || str[i] === '}') {
+              break;
+            } else {
+              i += 1;
+            }
+            skipped++;
+          }
+          continue;
+        }
+        if (!skipCurrent) {
+          if (word === 'par' || word === 'line') out += '\n';
+          else if (word === 'tab') out += '\t';
+          else if (word === 'emdash') out += '\u2014';
+          else if (word === 'endash') out += '\u2013';
+          else if (word === 'lquote' || word === 'rquote') out += "'";
+          else if (word === 'ldblquote' || word === 'rdblquote') out += '"';
+          else if (word === 'bullet') out += '- ';
+        }
+        continue;
+      }
+
+      i += 2;
+      continue;
+    }
+
+    if (!skipCurrent) {
+      out += ch;
+    }
+    i++;
+  }
+
+  return out
     .split('\n')
     .map((l) => l.trim())
-    .filter(Boolean)
-    .join('\n');
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 function cleanXmlText(xml: string): string {

@@ -275,6 +275,40 @@ export function MarkdownPreview({ content, onToggleCheckbox, onNavigateWikilink 
       continue;
     }
 
+    // Unordered bullet list item (- item or * item)
+    const bulletMatch = rawLine.match(/^(\s*)[-*]\s+(.*)$/);
+    if (bulletMatch) {
+      const indentLevel = Math.min(3, Math.floor(bulletMatch[1].length / 2));
+      renderedElements.push(
+        <div
+          key={i}
+          class="preview-list-item"
+          style={indentLevel > 0 ? { paddingLeft: `${indentLevel * 18}px` } : undefined}
+        >
+          <span class="preview-list-bullet" aria-hidden="true">&bull;</span>
+          <span class="preview-list-text">{renderInlineMarkdown(bulletMatch[2], onNavigateWikilink)}</span>
+        </div>
+      );
+      continue;
+    }
+
+    // Ordered list item (1. item)
+    const orderedMatch = rawLine.match(/^(\s*)(\d+)\.\s+(.*)$/);
+    if (orderedMatch) {
+      const indentLevel = Math.min(3, Math.floor(orderedMatch[1].length / 2));
+      renderedElements.push(
+        <div
+          key={i}
+          class="preview-list-item preview-ordered-item"
+          style={indentLevel > 0 ? { paddingLeft: `${indentLevel * 18}px` } : undefined}
+        >
+          <span class="preview-list-num">{orderedMatch[2]}.</span>
+          <span class="preview-list-text">{renderInlineMarkdown(orderedMatch[3], onNavigateWikilink)}</span>
+        </div>
+      );
+      continue;
+    }
+
     // Horizontal rule
     if (trimmed === '---' || trimmed === '***' || trimmed === '___') {
       renderedElements.push(<hr key={i} class="preview-hr" />);

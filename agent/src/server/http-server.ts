@@ -39,7 +39,13 @@ import { DocManager } from '../storage/doc-manager.js';
 import { PeerService } from '../peer/peer-service.js';
 import { AttachmentManager } from '../storage/attachments.js';
 import { extractTextFromDocxBuffer } from '../storage/docx-extractor.js';
-import { extractTextFromXlsx, extractMatrixFromCsv } from '../storage/office-extractor.js';
+import {
+  extractTextFromXlsx,
+  extractMatrixFromCsv,
+  extractTextFromPptx,
+  extractTextFromRtf,
+  extractTextFromOdf
+} from '../storage/office-extractor.js';
 import { extractTextFromPdfBuffer } from '../storage/pdf-extractor.js';
 import { generateSessionToken } from '../security.js';
 import {
@@ -220,7 +226,7 @@ export class AgentHttpServer {
       if (!reply.hasHeader('Content-Security-Policy')) {
         reply.header(
           'Content-Security-Policy',
-          "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; frame-src 'self' blob: data:; object-src 'self' blob: data:; connect-src 'self' ws: wss:;"
+          "default-src 'self'; script-src 'self' 'unsafe-inline'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; frame-src 'self' blob: data:; object-src 'self' blob: data:; connect-src 'self' ws: wss:;"
         );
       }
     });
@@ -1298,14 +1304,16 @@ export class AgentHttpServer {
             text = extractTextFromXlsx(buf);
           } else if (lowerName.endsWith('.csv') || lowerName.endsWith('.tsv')) {
             text = extractMatrixFromCsv(buf);
+          } else if (lowerName.endsWith('.pptx')) {
+            text = extractTextFromPptx(buf);
+          } else if (lowerName.endsWith('.rtf')) {
+            text = extractTextFromRtf(buf);
+          } else if (lowerName.endsWith('.odt') || lowerName.endsWith('.ods') || lowerName.endsWith('.odp')) {
+            text = extractTextFromOdf(buf);
           } else if (lowerName.endsWith('.pdf') || att.mimeType === 'application/pdf') {
             text = extractTextFromPdfBuffer(buf);
           } else if (
-            lowerName.endsWith('.txt') ||
-            lowerName.endsWith('.md') ||
-            lowerName.endsWith('.json') ||
-            lowerName.endsWith('.js') ||
-            lowerName.endsWith('.ts')
+            /\.(txt|md|markdown|mdx|json|js|mjs|cjs|jsx|ts|tsx|py|html|htm|css|scss|xml|yaml|yml|toml|ini|sh|sql|log)$/i.test(lowerName)
           ) {
             text = buf.toString('utf8');
           }
