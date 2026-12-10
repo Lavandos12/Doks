@@ -1,25 +1,39 @@
 import { h } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import * as pdfjsLib from 'pdfjs-dist';
 import { computePdfRenderPixelRatio } from '../../utils/documentViewer.js';
+import {
+  installBrowserPolyfills,
+  isPointerOnVerticalScrollbar,
+  safeDisposeResource
+} from '../../utils/browserPolyfills.js';
 
-type PDFDocumentProxy = Awaited<ReturnType<typeof pdfjsLib.getDocument>['promise']>;
+type PdfJsModule = typeof import('pdfjs-dist/legacy/build/pdf.mjs');
+type PDFDocumentProxy = Awaited<ReturnType<PdfJsModule['getDocument']>['promise']>;
 type PDFPageProxy = Awaited<ReturnType<PDFDocumentProxy['getPage']>>;
 type RenderTask = ReturnType<PDFPageProxy['render']>;
 
-let workerConfigured = false;
+let pdfJsPromise: Promise<PdfJsModule> | null = null;
 
-function ensurePdfWorkerConfigured() {
-  if (workerConfigured) return;
-  workerConfigured = true;
-  try {
-    pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-      'pdfjs-dist/build/pdf.worker.min.mjs',
-      import.meta.url
-    ).href;
-  } catch {
-    // Fallback if bundler does not support import.meta.url worker resolution
+function loadPdfJs(): Promise<PdfJsModule> {
+  if (!pdfJsPromise) {
+    pdfJsPromise = (async () => {
+      installBrowserPolyfills();
+      const [mod, workerMod] = await Promise.all([
+        import('pdfjs-dist/legacy/build/pdf.mjs'),
+        // @ts-ignore Vite resolves ?url into a static worker asset URL at dev and build time
+        import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url')
+      ]);
+      if (workerMod && typeof workerMod.default === 'string' && workerMod.default) {
+        mod.GlobalWorkerOptions.workerSrc = workerMod.default;
+      }
+      return mod;
+    })().catch((err) => {
+      // Allow retrying on transient network/module load failures
+      pdfJsPromise = null;
+      throw err;
+    });
   }
+  return pdfJsPromise;
 }
 
 function decodeBase64PdfDataUrl(dataUrl: string): Uint8Array | null {
@@ -109,8 +123,7 @@ function PdfPageSlot({ pdfDoc, pageNumber, targetWidth, aspectRatio, scrollRoot 
 
         renderTask = page.render({
           canvasContext: bufferCtx,
-          viewport: renderViewport,
-          canvas: bufferCanvas
+          viewport: renderViewport
         });
         await renderTask.promise;
         if (cancelled) return;
@@ -132,11 +145,7 @@ function PdfPageSlot({ pdfDoc, pageNumber, targetWidth, aspectRatio, scrollRoot 
     return () => {
       cancelled = true;
       if (renderTask) {
-        try {
-          renderTask.cancel();
-        } catch {
-          // Ignore cancellation races
-        }
+        safeDisposeResource(() => renderTask?.cancel());
       }
     };
   }, [pdfDoc, pageNumber, targetWidth, isNearViewport]);
@@ -231,12 +240,11 @@ export function PdfDocumentViewer({
   }, [cardWidth]);
 
   useEffect(() => {
-    ensurePdfWorkerConfigured();
     let destroyed = false;
     let activeDoc: PDFDocumentProxy | null = null;
-    let activeTask: ReturnType<typeof pdfjsLib.getDocument> | null = null;
+    let activeTask: ReturnType<PdfJsModule['getDocument']> | null = null;
 
-    const loadFromSource = async (urlToLoad: string): Promise<PDFDocumentProxy> => {
+    const loadFromSource = async (pdfjsLib: PdfJsModule, urlToLoad: string): Promise<PDFDocumentProxy> => {
       if (urlToLoad.startsWith('data:')) {
         const bytes = decodeBase64PdfDataUrl(urlToLoad);
         if (!bytes) throw new Error('Invalid base64 PDF data URL');
@@ -258,18 +266,21 @@ export function PdfDocumentViewer({
       setCurrentPage(1);
 
       try {
+        const pdfjsLib = await loadPdfJs();
+        if (destroyed) return;
+
         let doc: PDFDocumentProxy;
         try {
-          doc = await loadFromSource(src);
+          doc = await loadFromSource(pdfjsLib, src);
         } catch (primaryErr) {
           if (fallbackSrc && fallbackSrc !== src) {
-            doc = await loadFromSource(fallbackSrc);
+            doc = await loadFromSource(pdfjsLib, fallbackSrc);
           } else {
             throw primaryErr;
           }
         }
         if (destroyed) {
-          doc.cleanup().catch(() => {});
+          safeDisposeResource(() => doc.cleanup());
           return;
         }
         activeDoc = doc;
@@ -293,7 +304,7 @@ export function PdfDocumentViewer({
         }
 
         if (destroyed) {
-          doc.cleanup().catch(() => {});
+          safeDisposeResource(() => doc.cleanup());
           return;
         }
 
@@ -313,12 +324,8 @@ export function PdfDocumentViewer({
 
     return () => {
       destroyed = true;
-      if (activeTask) {
-        activeTask.destroy().catch(() => {});
-      }
-      if (activeDoc) {
-        activeDoc.cleanup().catch(() => {});
-      }
+      safeDisposeResource(() => activeTask?.destroy());
+      safeDisposeResource(() => activeDoc?.cleanup());
     };
   }, [src, fallbackSrc]);
 
@@ -367,7 +374,13 @@ export function PdfDocumentViewer({
             e.stopPropagation();
           }
         }}
-        onMouseDown={(e) => e.stopPropagation()}
+        onMouseDown={(e) => {
+          // Only stop propagation when dragging the vertical scrollbar thumb so clicking
+          // the PDF body still allows selecting, unlocking, erasing, or deleting the card.
+          if (isPointerOnVerticalScrollbar(e.currentTarget, e.clientX)) {
+            e.stopPropagation();
+          }
+        }}
       >
         {loading && (
           <div class="pdf-viewer-loading" role="status">

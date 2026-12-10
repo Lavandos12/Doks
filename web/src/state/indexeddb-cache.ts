@@ -28,9 +28,14 @@ export async function loadDocFromIndexedDb(docName: string, doc: Y.Doc): Promise
       const store = tx.objectStore(STORE_NAME);
       const req = store.get(docName);
       req.onsuccess = () => {
-        if (req.result && req.result instanceof Uint8Array) {
-          Y.applyUpdate(doc, req.result, 'indexeddb');
-          resolve(true);
+        if (req.result && req.result instanceof Uint8Array && req.result.byteLength > 0) {
+          try {
+            Y.applyUpdate(doc, req.result, 'indexeddb');
+            resolve(true);
+          } catch (err) {
+            console.warn('[indexeddb-cache] Ignoring corrupted cached snapshot for', docName, err);
+            resolve(false);
+          }
         } else {
           resolve(false);
         }

@@ -35,6 +35,7 @@ import { DialogContainer } from './ui/dialogs.js';
 import { ToastContainer } from './ui/toast.js';
 import { NoteEditor } from './components/notes/editor.js';
 import { BoardCanvas } from './components/board/board-canvas.js';
+import { ErrorBoundary } from './components/ErrorBoundary.js';
 import { showToast } from './ui/toast.js';
 import { t } from './i18n/index.js';
 
@@ -241,35 +242,43 @@ export function App() {
         {isSplitMode ? (
           <div class="split-view-container app-split-container">
             <div class="split-pane primary">
+              <ErrorBoundary key={`eb-primary-${activeBoardId}`} section="board-primary">
+                <BoardCanvas
+                  key={`board-${activeBoardId}`}
+                  boardId={activeBoardId}
+                  gridType={gridType}
+                  snapToGrid={snapToGrid}
+                />
+              </ErrorBoundary>
+            </div>
+            <div class="split-divider" />
+            <div class="split-pane secondary">
+              {splitTab && splitTab.type === 'note' ? (
+                <ErrorBoundary key={`eb-note-${splitTab.id}`} section="note-secondary">
+                  <NoteEditor key={`note-${splitTab.id}`} noteId={splitTab.id} />
+                </ErrorBoundary>
+              ) : (
+                <ErrorBoundary key={`eb-secondary-${splitTab?.id || activeBoardId}`} section="board-secondary">
+                  <BoardCanvas
+                    key={`board-${splitTab?.id || activeBoardId}`}
+                    boardId={splitTab?.id || activeBoardId}
+                    gridType={gridType}
+                    snapToGrid={snapToGrid}
+                  />
+                </ErrorBoundary>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div class="single-view-container" style={{ width: '100%', height: '100%' }}>
+            <ErrorBoundary key={`eb-main-${activeBoardId}`} section="board-main">
               <BoardCanvas
                 key={`board-${activeBoardId}`}
                 boardId={activeBoardId}
                 gridType={gridType}
                 snapToGrid={snapToGrid}
               />
-            </div>
-            <div class="split-divider" />
-            <div class="split-pane secondary">
-              {splitTab && splitTab.type === 'note' ? (
-                <NoteEditor key={`note-${splitTab.id}`} noteId={splitTab.id} />
-              ) : (
-                <BoardCanvas
-                  key={`board-${splitTab?.id || activeBoardId}`}
-                  boardId={splitTab?.id || activeBoardId}
-                  gridType={gridType}
-                  snapToGrid={snapToGrid}
-                />
-              )}
-            </div>
-          </div>
-        ) : (
-          <div class="single-view-container" style={{ width: '100%', height: '100%' }}>
-            <BoardCanvas
-              key={`board-${activeBoardId}`}
-              boardId={activeBoardId}
-              gridType={gridType}
-              snapToGrid={snapToGrid}
-            />
+            </ErrorBoundary>
           </div>
         )}
       </main>

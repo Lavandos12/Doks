@@ -115,53 +115,76 @@ export function getBoardMaps(doc: Y.Doc): BoardDocStructure {
   };
 }
 
+function safeFiniteNumber(value: unknown, fallback: number): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(num) ? num : fallback;
+}
+
 /**
- * Converts a child Y.Map node to a standard BoardNodeData object.
+ * Converts a child Y.Map node (or plain object fallback) to a standard BoardNodeData object.
+ * Hardened against partially synced or malformed remote Yjs entries.
  */
-export function nodeMapToData(id: string, map: Y.Map<any>): BoardNodeData {
-  const textVal = map.get('text');
-  const textStr = typeof textVal === 'string' ? textVal : (textVal instanceof Y.Text ? textVal.toString() : '');
+export function nodeMapToData(id: string, map: Y.Map<any> | Record<string, any> | null | undefined): BoardNodeData {
+  const read = (key: string): any => {
+    if (!map) return undefined;
+    try {
+      if (typeof (map as any).get === 'function') {
+        return (map as Y.Map<any>).get(key);
+      }
+      return (map as Record<string, any>)[key];
+    } catch {
+      return undefined;
+    }
+  };
+
+  const textVal = read('text');
+  const textStr = typeof textVal === 'string'
+    ? textVal
+    : (textVal instanceof Y.Text ? textVal.toString() : '');
+  const rawW = safeFiniteNumber(read('w'), 200);
+  const rawH = safeFiniteNumber(read('h'), 120);
+
   return {
     id,
-    type: map.get('type') || 'sticky',
-    x: map.get('x') ?? 0,
-    y: map.get('y') ?? 0,
-    w: map.get('w') ?? 200,
-    h: map.get('h') ?? 120,
+    type: read('type') || 'sticky',
+    x: safeFiniteNumber(read('x'), 0),
+    y: safeFiniteNumber(read('y'), 0),
+    w: rawW > 0 ? rawW : 200,
+    h: rawH > 0 ? rawH : 120,
     text: textStr,
-    color: map.get('color') || '1',
-    author: map.get('author') || '',
-    done: map.get('done') || false,
-    noteId: map.get('noteId') || undefined,
-    fileHash: map.get('fileHash') || undefined,
-    fileName: map.get('fileName') || undefined,
-    url: map.get('url') || undefined,
-    z: map.get('z') ?? 1,
-    locked: map.get('locked') || false,
-    fontSize: map.get('fontSize') || undefined,
-    hasCheckbox: map.get('hasCheckbox') || undefined,
-    shapeVariant: map.get('shapeVariant') || undefined,
-    svgPath: map.get('svgPath') || undefined,
-    strokeWidth: map.get('strokeWidth') || undefined,
-    opacity: map.get('opacity') || undefined,
-    extractedText: map.get('extractedText') || undefined,
-    showPreview: map.get('showPreview') || undefined,
-    deleted: map.get('deleted') || false,
-    deletedAt: map.get('deletedAt') || undefined,
-    scope: map.get('scope') || undefined,
-    originId: map.get('originId') || undefined,
-    promotedAt: map.get('promotedAt') || undefined,
-    promotedBy: map.get('promotedBy') || undefined,
-    chartType: map.get('chartType') || undefined,
-    chartData: map.get('chartData') || undefined,
-    points: map.get('points') || undefined,
-    drawMode: map.get('drawMode') || undefined,
-    description: map.get('description') || undefined,
-    codeLanguage: map.get('codeLanguage') || undefined,
-    fileDataUrl: map.get('fileDataUrl') || undefined,
-    uploaderOrigin: map.get('uploaderOrigin') || undefined,
-    imageUrl: map.get('imageUrl') || undefined,
-    reactions: map.get('reactions') || undefined
+    color: typeof read('color') === 'string' ? read('color') : '1',
+    author: typeof read('author') === 'string' ? read('author') : '',
+    done: Boolean(read('done')),
+    noteId: read('noteId') || undefined,
+    fileHash: read('fileHash') || undefined,
+    fileName: typeof read('fileName') === 'string' ? read('fileName') : undefined,
+    url: typeof read('url') === 'string' ? read('url') : undefined,
+    z: safeFiniteNumber(read('z'), 1),
+    locked: Boolean(read('locked')),
+    fontSize: typeof read('fontSize') === 'number' && Number.isFinite(read('fontSize')) ? read('fontSize') : undefined,
+    hasCheckbox: read('hasCheckbox') || undefined,
+    shapeVariant: read('shapeVariant') || undefined,
+    svgPath: typeof read('svgPath') === 'string' ? read('svgPath') : undefined,
+    strokeWidth: typeof read('strokeWidth') === 'number' && Number.isFinite(read('strokeWidth')) ? read('strokeWidth') : undefined,
+    opacity: typeof read('opacity') === 'number' && Number.isFinite(read('opacity')) ? read('opacity') : undefined,
+    extractedText: typeof read('extractedText') === 'string' ? read('extractedText') : undefined,
+    showPreview: read('showPreview') || undefined,
+    deleted: Boolean(read('deleted')),
+    deletedAt: typeof read('deletedAt') === 'number' ? read('deletedAt') : undefined,
+    scope: read('scope') || undefined,
+    originId: read('originId') || undefined,
+    promotedAt: read('promotedAt') || undefined,
+    promotedBy: read('promotedBy') || undefined,
+    chartType: read('chartType') || undefined,
+    chartData: read('chartData') || undefined,
+    points: Array.isArray(read('points')) ? read('points') : undefined,
+    drawMode: read('drawMode') || undefined,
+    description: typeof read('description') === 'string' ? read('description') : undefined,
+    codeLanguage: typeof read('codeLanguage') === 'string' ? read('codeLanguage') : undefined,
+    fileDataUrl: typeof read('fileDataUrl') === 'string' ? read('fileDataUrl') : undefined,
+    uploaderOrigin: typeof read('uploaderOrigin') === 'string' ? read('uploaderOrigin') : undefined,
+    imageUrl: typeof read('imageUrl') === 'string' ? read('imageUrl') : undefined,
+    reactions: read('reactions') || undefined
   };
 }
 

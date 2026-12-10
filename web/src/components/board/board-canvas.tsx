@@ -84,6 +84,7 @@ import {
   applyScrollDelta
 } from '../../utils/canvasScroll.js';
 import { PdfDocumentViewer } from './pdf-document-viewer.js';
+import { ErrorBoundary } from '../ErrorBoundary.js';
 import {
   buildPdfIframeUrl,
   classifyDocumentKind,
@@ -540,8 +541,13 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
   const [viewport, setViewport] = useState<ViewportCoord>(() => {
     const initialActiveNodes: BoardNodeData[] = [];
     yNodes.forEach((nodeMap, id) => {
-      const data = nodeMapToData(id, nodeMap);
-      if (!data.deleted) initialActiveNodes.push(data);
+      try {
+        if (!nodeMap) return;
+        const data = nodeMapToData(id, nodeMap);
+        if (!data.deleted) initialActiveNodes.push(data);
+      } catch (err) {
+        console.warn('[board-canvas] Skipping malformed initial node', id, err);
+      }
     });
 
     if (initialActiveNodes.length > 0) {
@@ -1261,8 +1267,13 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     const updateState = () => {
       const activeNodes: BoardNodeData[] = [];
       yNodes.forEach((nodeMap, id) => {
-        const data = nodeMapToData(id, nodeMap);
-        if (!data.deleted) activeNodes.push(data);
+        try {
+          if (!nodeMap) return;
+          const data = nodeMapToData(id, nodeMap);
+          if (!data.deleted) activeNodes.push(data);
+        } catch (err) {
+          console.warn('[board-canvas] Skipping malformed synced node', id, err);
+        }
       });
       setNodesList(activeNodes);
 
@@ -1277,7 +1288,9 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
 
       const activeEdges: BoardEdgeData[] = [];
       yEdges.forEach((edge) => {
-        if (!edge.deleted) activeEdges.push(edge);
+        if (edge && typeof edge === 'object' && !edge.deleted) {
+          activeEdges.push(edge);
+        }
       });
       setEdgesList(activeEdges);
     };
@@ -2214,7 +2227,12 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       }
     }
 
-    if (nonLockedIds.size === 0 && !edgeToDelete) return;
+    if (nonLockedIds.size === 0 && !edgeToDelete) {
+      if (idsToDelete.size > 0) {
+        showToast(`${t('canvas.locked')} — ${t('canvas.lock_unlock')} (Ctrl+L)`, 'info');
+      }
+      return;
+    }
 
     // 1. Optimistic Instant UI Deletion (0ms latency, zero flicker)
     setNodesList((prev) => prev.filter((n) => !nonLockedIds.has(n.id)));
@@ -2269,6 +2287,14 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
 
   // Delete a single node by id along with its incident edges
   const deleteSingleNode = (id: string) => {
+    const existingNode = nodeLookup.get(id);
+    const existingMap = yNodes.get(id);
+    const isLocked = Boolean(existingNode?.locked || (existingMap && typeof existingMap.get === 'function' && existingMap.get('locked')));
+    if (isLocked) {
+      showToast(`${t('canvas.locked')} — ${t('canvas.lock_unlock')} (Ctrl+L)`, 'info');
+      return;
+    }
+
     // 1. Optimistic Instant UI Deletion (0ms latency, zero flicker)
     setNodesList((prev) => prev.filter((n) => n.id !== id));
     setEdgesList((prev) => prev.filter((e) => e.from !== id && e.to !== id && (e as any).fromNode !== id && (e as any).toNode !== id));
@@ -4382,6 +4408,21 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     }
     setSelectedNodeIds(newSelected);
     setSelectedEdgeId(null);
+
+    // Clear stale input/iframe focus so keyboard shortcuts like Delete/Backspace always work on selected cards
+    if (
+      typeof document !== 'undefined' &&
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement !== document.body &&
+      !document.activeElement.closest(`[data-node-id="${node.id}"]`)
+    ) {
+      document.activeElement.blur();
+    } else if (
+      typeof document !== 'undefined' &&
+      document.activeElement instanceof HTMLIFrameElement
+    ) {
+      document.activeElement.blur();
+    }
 
     // If node is locked, do not initialize drag
     if (node.locked) return;
@@ -6591,7 +6632,11 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                           }}
                         />
                       )}
-                      <div class="node-file-header" onMouseDown={(e) => handleNodePointerDown(node, e as any)}>
+                      <div
+                        class="node-file-header"
+                        style={{ position: 'relative', zIndex: 12 }}
+                        onMouseDown={(e) => handleNodePointerDown(node, e as any)}
+                      >
                         <div class="node-file-title-group">
                           <Icon name={isSpreadsheetCard ? 'table' : 'file-text'} size={16} />
                           <span class="node-file-name" title={node.fileName || node.text}>
@@ -6687,6 +6732,21 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                               <span>{t('common.download')}</span>
                             </a>
                           )}
+                          {!isViewerMode.value && !isBoardLockedReadOnly && (
+                            <button
+                              type="button"
+                              class="node-file-btn node-file-btn-danger"
+                              data-testid="doc-card-delete-btn"
+                              aria-label={`Delete ${node.fileName || 'document'}`}
+                              title={`${t('context.delete')} (Delete)`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                deleteSingleNode(node.id);
+                              }}
+                            >
+                              <Icon name="trash" size={12} />
+                            </button>
+                          )}
                         </div>
                       </div>
 
@@ -6743,16 +6803,28 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                                   }}
                                 />
                               )}
-                              <PdfDocumentViewer
-                                src={pdfPrimaryUrl}
-                                fallbackSrc={pdfFallbackDataUrl}
-                                title={node.fileName || 'PDF'}
-                                cardWidth={node.w}
-                                onWheelCheck={shouldCardOwnWheel}
-                                onLoadError={() => {
+                              <ErrorBoundary
+                                section={`pdf-${node.id}`}
+                                onError={() => {
                                   setPdfNativeModeMap((prev) => ({ ...prev, [node.id]: true }));
                                 }}
-                              />
+                                fallback={
+                                  <div class="pdf-viewer-error" role="alert">
+                                    <span>PDF preview unavailable — use Native or Download above</span>
+                                  </div>
+                                }
+                              >
+                                <PdfDocumentViewer
+                                  src={pdfPrimaryUrl}
+                                  fallbackSrc={pdfFallbackDataUrl}
+                                  title={node.fileName || 'PDF'}
+                                  cardWidth={node.w}
+                                  onWheelCheck={shouldCardOwnWheel}
+                                  onLoadError={() => {
+                                    setPdfNativeModeMap((prev) => ({ ...prev, [node.id]: true }));
+                                  }}
+                                />
+                              </ErrorBoundary>
                             </div>
                           )
                         ) : (

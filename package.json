@@ -54,6 +54,6 @@
   },
   "dependencies": {
     "lib0": "^0.2.120",
-    "pdfjs-dist": "^6.5.438"
+    "pdfjs-dist": "4.10.38"
   }
 }
