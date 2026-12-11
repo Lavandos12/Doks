@@ -47,6 +47,7 @@ class ApiClient {
   private sessionToken: string = '';
   private bridgeToken: string = '';
   private tokenPromise: Promise<string> | null = null;
+  private lastStatus: AgentStatusResponse | null = null;
 
   constructor() {
     this.extractCookieToken();
@@ -101,6 +102,7 @@ class ApiClient {
 
         if (res.ok) {
           const data: AgentStatusResponse = await res.json();
+          this.lastStatus = data;
           if (data.token) {
             this.sessionToken = data.token;
           }
@@ -115,6 +117,10 @@ class ApiClient {
     })();
 
     return this.tokenPromise;
+  }
+
+  public getLastStatus(): AgentStatusResponse | null {
+    return this.lastStatus;
   }
 
   public getSessionToken(): string {

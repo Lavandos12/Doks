@@ -5,7 +5,7 @@ import { api } from '../../api/client.js';
 
 interface PasswordModalProps {
   isOpen: boolean;
-  onSuccess: () => void;
+  onSuccess: (token?: string) => void;
 }
 
 export function PasswordModal({ isOpen, onSuccess }: PasswordModalProps): VNode | null {
@@ -29,7 +29,7 @@ export function PasswordModal({ isOpen, onSuccess }: PasswordModalProps): VNode 
       if (res.ok) {
         const data = await res.json();
         if (data.token) api.setSessionToken(data.token);
-        onSuccess();
+        onSuccess(data.token);
       } else {
         setError('Invalid team password');
       }

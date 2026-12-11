@@ -148,7 +148,20 @@ export class AgentHttpServer {
     this.peerService = options.peerService;
     this.snapshotManager = options.snapshotManager;
     this.attachmentManager = options.attachmentManager;
-    this.sessionToken = generateSessionToken();
+    const startupPassword = process.env.DOKS_PASSWORD || process.env.TEAM_PASSWORD || '';
+    if (startupPassword) {
+      const salt = this.config.teamKey || this.config.agentId || 'doks-default';
+      this.sessionToken = crypto
+        .createHmac('sha256', startupPassword)
+        .update(`doks-host-session-v1:${salt}`)
+        .digest('hex');
+      this.peerSessionToken = crypto
+        .createHmac('sha256', startupPassword)
+        .update(`doks-peer-session-v1:${salt}`)
+        .digest('hex');
+    } else {
+      this.sessionToken = generateSessionToken();
+    }
     this.webDistPath = resolveWebDist(options.webDistPath);
     this.bridgeService = new BridgeService(this.config.webPort || 3000, this.config.statePath);
 
@@ -271,11 +284,15 @@ export class AgentHttpServer {
       // Check query parameter for bridge token /?b=... or /?bridge=...
       const queryBridgeToken = (req.query as any)?.b || (req.query as any)?.bridge;
       if (queryBridgeToken && typeof queryBridgeToken === 'string' && this.bridgeService.isValidBridgeToken(queryBridgeToken)) {
-        reply.setCookie('doks_bridge', queryBridgeToken, {
+        const bridgeCookieOpts: { path: string; httpOnly: boolean; sameSite: 'lax'; secure?: boolean } = {
           path: '/',
           httpOnly: true,
           sameSite: 'lax'
-        });
+        };
+        if (this.isHttpsRequest(req)) {
+          bridgeCookieOpts.secure = true;
+        }
+        reply.setCookie('doks_bridge', queryBridgeToken, bridgeCookieOpts);
       }
 
       // Check query parameter for magic link password ?pwd=... or ?key=... (constant-time comparison)
@@ -285,16 +302,9 @@ export class AgentHttpServer {
         const hashQuery = crypto.createHash('sha256').update(queryPwd, 'utf8').digest();
         const hashExpected = crypto.createHash('sha256').update(configuredPassword, 'utf8').digest();
         if (crypto.timingSafeEqual(hashQuery, hashExpected)) {
-          reply.setCookie('doks_session', this.sessionToken, {
-            path: '/',
-            httpOnly: false,
-            sameSite: 'lax'
-          });
-          reply.setCookie('doks_peer', this.peerSessionToken, {
-            path: '/',
-            httpOnly: false,
-            sameSite: 'lax'
-          });
+          const cookieOpts = this.getSessionCookieOptions(req);
+          reply.setCookie('doks_session', this.sessionToken, cookieOpts);
+          reply.setCookie('doks_peer', this.peerSessionToken, cookieOpts);
         }
       }
 
@@ -321,11 +331,7 @@ export class AgentHttpServer {
         if (!configuredPassword) {
           const tokenToIssue = isLoopback ? this.sessionToken : this.peerSessionToken;
           const cookieName = isLoopback ? 'doks_session' : 'doks_peer';
-          reply.setCookie(cookieName, tokenToIssue, {
-            path: '/',
-            httpOnly: false, // allow JS to read token
-            sameSite: 'lax'
-          });
+          reply.setCookie(cookieName, tokenToIssue, this.getSessionCookieOptions(req));
         }
       }
 
@@ -373,6 +379,17 @@ export class AgentHttpServer {
 
   public getBridgeService(): BridgeService {
     return this.bridgeService;
+  }
+
+  private getSafeBridgeStatus(includeToken: boolean) {
+    const status = this.bridgeService.getStatus();
+    if (includeToken) return status;
+    return {
+      ...status,
+      localUrl: null,
+      publicUrl: null,
+      primaryUrl: null
+    };
   }
 
   private isPrivateIPv4(ip: string): boolean {
@@ -474,6 +491,37 @@ export class AgentHttpServer {
     return false;
   }
 
+  private isHttpsRequest(req: any): boolean {
+    const xfProto = String(req?.headers?.['x-forwarded-proto'] || '').toLowerCase();
+    if (xfProto.split(',')[0].trim() === 'https') return true;
+    return req?.protocol === 'https';
+  }
+
+  private getSessionCookieOptions(req: any): {
+    path: string;
+    httpOnly: boolean;
+    sameSite: 'lax';
+    maxAge: number;
+    secure?: boolean;
+  } {
+    const opts: {
+      path: string;
+      httpOnly: boolean;
+      sameSite: 'lax';
+      maxAge: number;
+      secure?: boolean;
+    } = {
+      path: '/',
+      httpOnly: false,
+      sameSite: 'lax',
+      maxAge: 60 * 60 * 24 * 30 // 30 days so iOS Safari/Chrome keep session across reloads
+    };
+    if (this.isHttpsRequest(req)) {
+      opts.secure = true;
+    }
+    return opts;
+  }
+
   private isValidSession(req: any): boolean {
     return this.isHostSession(req) || this.isPeerCollabSession(req);
   }
@@ -542,6 +590,12 @@ export class AgentHttpServer {
     this.fastify.post('/api/auth/login', async (req, reply) => {
       const clientIp = (req.ip || req.raw?.socket?.remoteAddress || req.socket?.remoteAddress || 'unknown').replace(/^::ffff:/, '');
       const now = Date.now();
+      // Periodically prune expired rate-limit entries to prevent unbounded memory growth
+      if (this.loginAttempts.size > 100) {
+        for (const [ip, rec] of this.loginAttempts.entries()) {
+          if (now >= rec.resetAt) this.loginAttempts.delete(ip);
+        }
+      }
       const attempt = this.loginAttempts.get(clientIp);
 
       if (attempt && attempt.count >= 5 && now < attempt.resetAt) {
@@ -568,8 +622,9 @@ export class AgentHttpServer {
 
       if (isMatch) {
         this.loginAttempts.delete(clientIp);
-        reply.setCookie('doks_session', this.sessionToken, { path: '/', httpOnly: false, sameSite: 'lax' });
-        reply.setCookie('doks_peer', this.peerSessionToken, { path: '/', httpOnly: false, sameSite: 'lax' });
+        const cookieOpts = this.getSessionCookieOptions(req);
+        reply.setCookie('doks_session', this.sessionToken, cookieOpts);
+        reply.setCookie('doks_peer', this.peerSessionToken, cookieOpts);
         return { ok: true, token: this.sessionToken };
       }
 
@@ -644,7 +699,7 @@ export class AgentHttpServer {
         inviteUri: isHost ? networkOverview.inviteUri : undefined,
         viewerMode: isViewer,
         allowSolo: isViewer ? this.bridgeService.isSoloAllowed() : isHost,
-        bridge: this.bridgeService.getStatus(),
+        bridge: this.getSafeBridgeStatus(isHost),
         passwordRequired: isAuthRequired,
         authenticated: isAuthenticated
       };
@@ -709,9 +764,9 @@ export class AgentHttpServer {
       };
     });
 
-    // API: Bridge Service Status & Control
-    this.fastify.get('/api/bridge/status', async () => {
-      return this.bridgeService.getStatus();
+    // API: Bridge Service Status & Control (redact tokenized URLs for non-host callers)
+    this.fastify.get('/api/bridge/status', async (req) => {
+      return this.getSafeBridgeStatus(this.isHostSession(req));
     });
 
     this.fastify.post('/api/bridge/enable', async (req, reply) => {
@@ -762,7 +817,7 @@ export class AgentHttpServer {
         return reply.code(403).send({ error: 'Forbidden: Team key configuration requires host privileges' });
       }
       const body = req.body as { teamKey?: string };
-      if (!body?.teamKey || body.teamKey.trim().length !== 64) {
+      if (!body?.teamKey || !/^[a-f0-9]{64}$/i.test(body.teamKey.trim())) {
         return reply.code(400).send({ error: 'Valid 64-character hex team key is required' });
       }
 
@@ -855,15 +910,18 @@ export class AgentHttpServer {
       };
     });
 
-    // API: Add peer (1.6 protect team key mutation)
+    // API: Add peer (host only to prevent unauthorized outbound SSRF / peer injection)
     this.fastify.post('/api/peers', async (req, reply) => {
       const isHost = this.isHostSession(req);
+      if (!isHost) {
+        return reply.code(403).send({ error: 'Forbidden: Adding peers requires host privileges' });
+      }
       const body = req.body as { address?: string; peer?: string };
       const target = body?.address || body?.peer;
-      if (!target) {
+      if (!target || typeof target !== 'string') {
         return reply.code(400).send({ error: 'address or peer is required' });
       }
-      this.peerService.addPeer(target, isHost);
+      this.peerService.addPeer(target, true);
       return {
         success: true,
         peers: this.peerService.getPeersStatus(),
@@ -884,8 +942,11 @@ export class AgentHttpServer {
       return { success: true, peers: this.peerService.getPeersStatus() };
     });
 
-    // API: Snapshots list
-    this.fastify.get('/api/snapshots', async () => {
+    // API: Snapshots list (host only)
+    this.fastify.get('/api/snapshots', async (req, reply) => {
+      if (!this.isHostSession(req)) {
+        return reply.code(403).send({ error: 'Forbidden: Viewing snapshots requires host privileges' });
+      }
       if (!this.snapshotManager) return [];
       return this.snapshotManager.listSnapshots();
     });
@@ -1165,8 +1226,11 @@ export class AgentHttpServer {
       }
     });
 
-    // API: Create snapshot
-    this.fastify.post('/api/snapshots', async () => {
+    // API: Create snapshot (host only to prevent disk exhaustion by peers)
+    this.fastify.post('/api/snapshots', async (req, reply) => {
+      if (!this.isHostSession(req)) {
+        return reply.code(403).send({ error: 'Forbidden: Creating snapshots requires host privileges' });
+      }
       if (!this.snapshotManager) return { error: 'Snapshots disabled' };
       const meta = this.snapshotManager.createSnapshot();
       return { success: true, snapshot: meta };
@@ -1385,6 +1449,7 @@ export class AgentHttpServer {
         }
 
         let fetched = false;
+        const MAX_PEER_ATTACHMENT_BYTES = 15 * 1024 * 1024;
         for (const candidate of candidateOrigins) {
           try {
             const controller = new AbortController();
@@ -1392,8 +1457,20 @@ export class AgentHttpServer {
             const res = await fetch(`${candidate}/api/attachments/${hash}`, { signal: controller.signal });
             clearTimeout(timer);
             if (res.ok) {
+              const declaredLen = Number(res.headers.get('content-length') || 0);
+              if (Number.isFinite(declaredLen) && declaredLen > MAX_PEER_ATTACHMENT_BYTES) {
+                continue;
+              }
               const arrayBuf = await res.arrayBuffer();
+              if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > MAX_PEER_ATTACHMENT_BYTES) {
+                continue;
+              }
               const buf = Buffer.from(arrayBuf);
+              // Integrity check: verify downloaded bytes match the requested SHA-256 content hash
+              const computedHash = crypto.createHash('sha256').update(buf).digest('hex');
+              if (computedHash !== hash) {
+                continue;
+              }
               const contentDisp = res.headers.get('content-disposition') || '';
               const matchName = contentDisp.match(/filename="?([^";]+)"?/);
               const fetchedName = matchName ? decodeURIComponent(matchName[1]) : `${hash.slice(0, 8)}.bin`;

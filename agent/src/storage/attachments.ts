@@ -368,19 +368,28 @@ export class AttachmentManager {
    * Splits attachment into 256 KB chunks for P2P mesh sync.
    */
   public getChunk(hash: string, chunkIndex: number, chunkSize = 256 * 1024): { data: Buffer; totalChunks: number } | null {
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || !Number.isInteger(chunkSize) || chunkSize <= 0 || chunkSize > 1024 * 1024) {
+      return null;
+    }
     const att = this.getAttachment(hash);
     if (!att || !fs.existsSync(att.filePath)) return null;
 
-    const fd = fs.openSync(att.filePath, 'r');
     const totalChunks = Math.ceil(att.size / chunkSize) || 1;
-    const buffer = Buffer.alloc(chunkSize);
-    const bytesRead = fs.readSync(fd, buffer, 0, chunkSize, chunkIndex * chunkSize);
-    fs.closeSync(fd);
+    if (chunkIndex >= totalChunks) return null;
 
-    return {
-      data: buffer.subarray(0, bytesRead),
-      totalChunks
-    };
+    const fd = fs.openSync(att.filePath, 'r');
+    try {
+      const buffer = Buffer.alloc(chunkSize);
+      const bytesRead = fs.readSync(fd, buffer, 0, chunkSize, chunkIndex * chunkSize);
+      return {
+        data: buffer.subarray(0, bytesRead),
+        totalChunks
+      };
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
   }
 
   /**

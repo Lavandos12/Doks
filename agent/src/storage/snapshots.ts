@@ -23,6 +23,7 @@ export class SnapshotManager {
   private r2Storage?: R2Storage;
   private r2SyncInterval?: NodeJS.Timeout;
   private lastR2UploadedHash = '';
+  private isSyncingR2 = false;
 
   constructor(snapshotsDir: string, docManager: DocManager, autoIntervalMs = 600000, r2Storage?: R2Storage) {
     this.snapshotsDir = snapshotsDir;
@@ -332,7 +333,9 @@ export class SnapshotManager {
   }
 
   public async syncToR2(): Promise<void> {
-    if (!this.r2Storage?.isConfigured()) return;
+    if (!this.r2Storage?.isConfigured() || this.isSyncingR2) return;
+    this.isSyncingR2 = true;
+    const tmpPath = path.join(this.snapshotsDir, `r2-sync-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.json`);
     try {
       const docs = this.docManager.getAllDocs();
       if (docs.size === 0) return;
@@ -350,17 +353,18 @@ export class SnapshotManager {
       const hash = crypto.createHash('sha256').update(jsonStr).digest('hex');
       if (hash === this.lastR2UploadedHash) return;
 
-      const tmpPath = path.join(this.snapshotsDir, 'r2-sync-temp.json');
       fs.writeFileSync(tmpPath, jsonStr, 'utf8');
       const uploaded = await this.r2Storage.uploadFile('doks-latest-snapshot.json', tmpPath);
       if (uploaded) {
         this.lastR2UploadedHash = hash;
       }
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {}
     } catch (err) {
       console.error('[SnapshotManager] Failed to sync snapshot to R2:', err);
+    } finally {
+      this.isSyncingR2 = false;
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {}
     }
   }
 

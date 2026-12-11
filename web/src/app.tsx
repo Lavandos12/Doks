@@ -20,7 +20,8 @@ import {
   TEAM_MAIN_BOARD_ID,
   SOLO_MAIN_BOARD_ID,
   soloMaps,
-  currentScope
+  currentScope,
+  yjsClient
 } from './state/app-state.js';
 import { PasswordModal } from './components/layout/password-modal.js';
 import { api } from './api/client.js';
@@ -184,11 +185,15 @@ export function App() {
   };
 
   const isViewer = Boolean(isViewerMode.value || agentStatus.value?.viewerMode);
+  const isCloudHost = typeof window !== 'undefined' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
+  const isAuthPending = isCloudHost && agentStatus.value === null;
+  const isPasswordLocked = Boolean(agentStatus.value?.passwordRequired && !agentStatus.value?.authenticated);
+  const isBoardGated = isPasswordLocked || isAuthPending;
 
   return (
     <div class={`app-layout theme-dark view-board-canvas ${isViewer ? 'is-viewer-mode' : ''}`}>
       {/* Compact Read-Only Indicator for Mobile/Bridge sessions with 3.2 unlock option */}
-      {isViewer && (
+      {isViewer && !isBoardGated && (
         <div
           class="bridge-viewer-banner"
           style={{
@@ -237,9 +242,15 @@ export function App() {
         </div>
       )}
 
-      {/* Miro 100vw × 100dvh Unified Workspace */}
+      {/* Miro 100vw × 100dvh Unified Workspace — gated while password-locked or checking cloud auth so stale cached data never flashes */}
       <main class="main-viewport">
-        {isSplitMode ? (
+        {isBoardGated ? (
+          <div
+            class="password-gate-backdrop"
+            style={{ width: '100%', height: '100%', background: '#0b0d14' }}
+            aria-hidden="true"
+          />
+        ) : isSplitMode ? (
           <div class="split-view-container app-split-container">
             <div class="split-pane primary">
               <ErrorBoundary key={`eb-primary-${activeBoardId}`} section="board-primary">
@@ -382,13 +393,20 @@ export function App() {
       )}
 
       {/* Team Password Protection Modal */}
-      {agentStatus.value?.passwordRequired && !agentStatus.value?.authenticated && (
+      {isPasswordLocked && (
         <PasswordModal
           isOpen={true}
-          onSuccess={() => {
+          onSuccess={(token) => {
+            if (token) {
+              api.setSessionToken(token);
+            }
+            if (agentStatus.value) {
+              agentStatus.value = { ...agentStatus.value, authenticated: true, token: token || agentStatus.value.token };
+            }
+            yjsClient.notifyAuthenticated(token);
             api.getStatus().then((status) => {
               agentStatus.value = status;
-            });
+            }).catch(() => {});
           }}
         />
       )}

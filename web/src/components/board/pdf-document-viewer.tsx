@@ -1,11 +1,17 @@
 import { h } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
-import { computePdfRenderPixelRatio } from '../../utils/documentViewer.js';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   installBrowserPolyfills,
   isPointerOnVerticalScrollbar,
   safeDisposeResource
 } from '../../utils/browserPolyfills.js';
+import {
+  clampCanvasDimensions,
+  computePdfRenderBudget,
+  isConstrainedMobileBrowser,
+  releaseCanvasMemory,
+  type PdfRenderBudget
+} from '../../utils/mobileMemory.js';
 
 type PdfJsModule = typeof import('pdfjs-dist/legacy/build/pdf.mjs');
 type PDFDocumentProxy = Awaited<ReturnType<PdfJsModule['getDocument']>['promise']>;
@@ -58,13 +64,21 @@ interface PdfPageSlotProps {
   targetWidth: number;
   aspectRatio: number;
   scrollRoot: HTMLDivElement | null;
+  budget: PdfRenderBudget;
 }
 
-function PdfPageSlot({ pdfDoc, pageNumber, targetWidth, aspectRatio, scrollRoot }: PdfPageSlotProps) {
+function PdfPageSlot({ pdfDoc, pageNumber, targetWidth, aspectRatio, scrollRoot, budget }: PdfPageSlotProps) {
   const slotRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [isNearViewport, setIsNearViewport] = useState(pageNumber <= 3);
+  const [isNearViewport, setIsNearViewport] = useState(pageNumber <= budget.initialRenderPages);
   const [hasRendered, setHasRendered] = useState(false);
+
+  // Release GPU backing-store memory when page unmounts (critical on iOS WebKit)
+  useEffect(() => {
+    return () => {
+      releaseCanvasMemory(canvasRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     const el = slotRef.current;
@@ -77,66 +91,103 @@ function PdfPageSlot({ pdfDoc, pageNumber, targetWidth, aspectRatio, scrollRoot 
         for (const entry of entries) {
           if (entry.isIntersecting) {
             setIsNearViewport(true);
-            break;
+          } else if (budget.unloadOffscreenPages) {
+            setIsNearViewport(false);
+            setHasRendered(false);
+            releaseCanvasMemory(canvasRef.current);
           }
         }
       },
       {
         root: scrollRoot || undefined,
-        rootMargin: '600px 0px'
+        rootMargin: `${budget.observerMarginPx}px 0px`
       }
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, [scrollRoot]);
+  }, [scrollRoot, budget.unloadOffscreenPages, budget.observerMarginPx]);
 
   useEffect(() => {
     if (!isNearViewport) return;
     let cancelled = false;
     let renderTask: RenderTask | null = null;
+    let activePage: PDFPageProxy | null = null;
 
     const renderPage = async () => {
+      let bufferCanvas: HTMLCanvasElement | null = null;
       try {
         const page = await pdfDoc.getPage(pageNumber);
+        activePage = page;
         if (cancelled) return;
         const canvas = canvasRef.current;
         if (!canvas) return;
 
         const baseViewport = page.getViewport({ scale: 1 });
         const displayWidth = Math.max(200, targetWidth);
-        const cssScale = displayWidth / Math.max(1, baseViewport.width);
-        const pixelRatio = computePdfRenderPixelRatio(window.devicePixelRatio || 1, displayWidth);
-        const renderViewport = page.getViewport({ scale: cssScale * pixelRatio });
+        const rawCssScale = displayWidth / Math.max(1, baseViewport.width);
+        const rawScale = rawCssScale * budget.pixelRatio;
+        const rawViewport = page.getViewport({ scale: rawScale });
+        const clamped = clampCanvasDimensions(rawViewport.width, rawViewport.height, budget.maxCanvasPixels);
+        const clampedScale = rawScale * (clamped.width / Math.max(1, rawViewport.width));
+        const renderViewport = page.getViewport({ scale: clampedScale });
 
         const targetPixelW = Math.max(1, Math.floor(renderViewport.width));
         const targetPixelH = Math.max(1, Math.floor(renderViewport.height));
 
-        // Render into an offscreen canvas first so resizing never flashes white
-        const bufferCanvas = document.createElement('canvas');
-        bufferCanvas.width = targetPixelW;
-        bufferCanvas.height = targetPixelH;
-        const bufferCtx = bufferCanvas.getContext('2d', { alpha: false });
-        if (!bufferCtx) return;
+        if (budget.useOffscreenBuffer) {
+          // Desktop: offscreen canvas prevents white flash during resize, then immediately freed
+          bufferCanvas = document.createElement('canvas');
+          bufferCanvas.width = targetPixelW;
+          bufferCanvas.height = targetPixelH;
+          const bufferCtx = bufferCanvas.getContext('2d', { alpha: false });
+          if (!bufferCtx) return;
 
-        bufferCtx.fillStyle = '#ffffff';
-        bufferCtx.fillRect(0, 0, targetPixelW, targetPixelH);
+          bufferCtx.fillStyle = '#ffffff';
+          bufferCtx.fillRect(0, 0, targetPixelW, targetPixelH);
 
-        renderTask = page.render({
-          canvasContext: bufferCtx,
-          viewport: renderViewport
-        });
-        await renderTask.promise;
-        if (cancelled) return;
+          renderTask = page.render({
+            canvasContext: bufferCtx,
+            viewport: renderViewport
+          });
+          await renderTask.promise;
+          if (cancelled) return;
 
-        canvas.width = targetPixelW;
-        canvas.height = targetPixelH;
-        const mainCtx = canvas.getContext('2d', { alpha: false });
-        if (mainCtx) {
-          mainCtx.drawImage(bufferCanvas, 0, 0);
+          canvas.width = targetPixelW;
+          canvas.height = targetPixelH;
+          const mainCtx = canvas.getContext('2d', { alpha: false });
+          if (mainCtx) {
+            mainCtx.drawImage(bufferCanvas, 0, 0);
+          }
+          releaseCanvasMemory(bufferCanvas);
+          bufferCanvas = null;
+        } else {
+          // Mobile / iOS WebKit: render directly into visible canvas to halve peak GPU memory
+          canvas.width = targetPixelW;
+          canvas.height = targetPixelH;
+          const mainCtx = canvas.getContext('2d', { alpha: false });
+          if (!mainCtx) return;
+
+          mainCtx.fillStyle = '#ffffff';
+          mainCtx.fillRect(0, 0, targetPixelW, targetPixelH);
+
+          renderTask = page.render({
+            canvasContext: mainCtx,
+            viewport: renderViewport
+          });
+          await renderTask.promise;
+          if (cancelled) return;
         }
+
         setHasRendered(true);
+        // Drop decoded per-page intermediate buffers after rasterizing to canvas
+        safeDisposeResource(() => (page as any).cleanup?.());
       } catch (err: any) {
         if (err?.name === 'RenderingCancelledException' || cancelled) return;
+      } finally {
+        if (bufferCanvas) {
+          releaseCanvasMemory(bufferCanvas);
+          bufferCanvas = null;
+        }
       }
     };
 
@@ -147,8 +198,11 @@ function PdfPageSlot({ pdfDoc, pageNumber, targetWidth, aspectRatio, scrollRoot 
       if (renderTask) {
         safeDisposeResource(() => renderTask?.cancel());
       }
+      if (activePage) {
+        safeDisposeResource(() => (activePage as any).cleanup?.());
+      }
     };
-  }, [pdfDoc, pageNumber, targetWidth, isNearViewport]);
+  }, [pdfDoc, pageNumber, targetWidth, isNearViewport, budget]);
 
   const estimatedHeight = Math.max(120, Math.round(targetWidth * aspectRatio));
 
@@ -204,6 +258,16 @@ export function PdfDocumentViewer({
   const [loadFailed, setLoadFailed] = useState<boolean>(false);
   const [renderWidth, setRenderWidth] = useState<number>(() => Math.max(240, Math.round(cardWidth - 28)));
   const resizeTimerRef = useRef<number | null>(null);
+  const isMobile = useMemo(() => isConstrainedMobileBrowser(), []);
+  const budget = useMemo(
+    () =>
+      computePdfRenderBudget({
+        isMobile,
+        devicePixelRatio: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+        pageWidthCssPx: renderWidth
+      }),
+    [isMobile, renderWidth]
+  );
 
   // Debounce width updates so resizing the card stays silky smooth and re-renders crisp on settle
   useEffect(() => {
@@ -248,11 +312,15 @@ export function PdfDocumentViewer({
       if (urlToLoad.startsWith('data:')) {
         const bytes = decodeBase64PdfDataUrl(urlToLoad);
         if (!bytes) throw new Error('Invalid base64 PDF data URL');
-        activeTask = pdfjsLib.getDocument({ data: bytes });
+        activeTask = pdfjsLib.getDocument({
+          data: bytes,
+          disableAutoFetch: isMobile
+        });
       } else {
         activeTask = pdfjsLib.getDocument({
           url: urlToLoad,
-          withCredentials: true
+          withCredentials: true,
+          disableAutoFetch: isMobile
         });
       }
       return await activeTask.promise;
@@ -285,14 +353,14 @@ export function PdfDocumentViewer({
         }
         activeDoc = doc;
 
-        // Read first page aspect ratio immediately; probe up to first 6 pages for accurate mixed-orientation heights
+        // Read first page aspect ratio; on mobile only probe page 1 to keep memory tiny
         const numPages = doc.numPages;
         const firstPage = await doc.getPage(1);
         const firstVp = firstPage.getViewport({ scale: 1 });
         const defaultRatio = firstVp.height / Math.max(1, firstVp.width);
 
         const ratios: number[] = new Array(numPages).fill(defaultRatio);
-        const probeLimit = Math.min(numPages, 6);
+        const probeLimit = isMobile ? 1 : Math.min(numPages, 6);
         for (let p = 2; p <= probeLimit; p++) {
           try {
             const pg = await doc.getPage(p);
@@ -327,7 +395,7 @@ export function PdfDocumentViewer({
       safeDisposeResource(() => activeTask?.destroy());
       safeDisposeResource(() => activeDoc?.cleanup());
     };
-  }, [src, fallbackSrc]);
+  }, [src, fallbackSrc, isMobile]);
 
   const handleScroll = () => {
     const container = scrollRef.current;
@@ -363,6 +431,7 @@ export function PdfDocumentViewer({
       data-testid="pdf-canvas-viewer"
       data-pdf-pages={totalPages}
       data-pdf-current-page={currentPage}
+      data-pdf-mobile-budget={isMobile ? '1' : '0'}
       aria-label={title}
     >
       <div
@@ -403,6 +472,7 @@ export function PdfDocumentViewer({
                 targetWidth={renderWidth}
                 aspectRatio={ratio}
                 scrollRoot={scrollRef.current}
+                budget={budget}
               />
             ))}
           </div>

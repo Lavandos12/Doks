@@ -12,6 +12,7 @@ import {
   getIndexMaps,
   getBoardDocName,
   getNoteDocName,
+  getScopedIndexDocName,
   isSoloDoc
 } from '@doks/shared';
 import { DocManager } from '../storage/doc-manager.js';
@@ -290,13 +291,17 @@ export class PeerService extends EventEmitter {
           if (fs.existsSync(blobsDir)) {
             for (const f of fs.readdirSync(blobsDir)) {
               const h = path.basename(f, path.extname(f));
-              if (h.length === 64 && /^[a-f0-9]{64}$/i.test(h)) hashSet.add(h);
+              if (h.length === 64 && /^[a-f0-9]{64}$/i.test(h) && !this.isSoloOnlyAttachment(h)) {
+                hashSet.add(h);
+              }
             }
           }
           if (fs.existsSync(attDir)) {
             for (const f of fs.readdirSync(attDir)) {
               const h = path.basename(f, path.extname(f));
-              if (h.length === 64 && /^[a-f0-9]{64}$/i.test(h)) hashSet.add(h);
+              if (h.length === 64 && /^[a-f0-9]{64}$/i.test(h) && !this.isSoloOnlyAttachment(h)) {
+                hashSet.add(h);
+              }
             }
           }
 
@@ -321,6 +326,9 @@ export class PeerService extends EventEmitter {
 
     conn.on('attachment-request', ({ hash, chunkIndex }: { hash: string; chunkIndex: number }) => {
       if (!this.attachmentManager) return;
+      if (this.isSoloOnlyAttachment(hash)) {
+        return;
+      }
       const att = this.attachmentManager.getAttachment(hash);
       if (!att) return;
       const chunk = this.attachmentManager.getChunk(hash, chunkIndex);
@@ -523,7 +531,7 @@ export class PeerService extends EventEmitter {
       teamKeyFromInvite = parts[1]?.trim();
     }
 
-    if (allowKeyAdoption && teamKeyFromInvite && teamKeyFromInvite.length === 64) {
+    if (allowKeyAdoption && teamKeyFromInvite && /^[a-f0-9]{64}$/i.test(teamKeyFromInvite)) {
       this.config.teamKey = teamKeyFromInvite;
       const doksDir = path.dirname(this.config.statePath);
       const configPath = path.join(doksDir, 'config.json');
@@ -535,9 +543,15 @@ export class PeerService extends EventEmitter {
 
     const rawList = clean.split(',').map((a) => a.trim()).filter(Boolean);
     for (let address of rawList) {
+      // Strip any path/query component
+      address = address.split('/')[0].trim();
       // If address is just an IP without port (e.g. 26.153.49.48), default port to peerPort (4747)
       if (!address.includes(':')) {
         address = `${address}:${this.config.peerPort || 4747}`;
+      }
+      if (!this.isAllowedPeerAddress(address)) {
+        logger.warn(`[PeerService] Rejected disallowed peer address: ${address}`);
+        continue;
       }
 
       if (!this.outboundPeers.has(address)) {
@@ -552,6 +566,33 @@ export class PeerService extends EventEmitter {
       }
     }
     this.emit('peers-changed', this.getPeersStatus());
+  }
+
+  public isSoloOnlyAttachment(hash: string): boolean {
+    if (!hash || typeof hash !== 'string') return false;
+    const soloIndex = this.docManager.getDoc(getScopedIndexDocName('solo'));
+    const teamIndex = this.docManager.getDoc(getScopedIndexDocName('team'));
+    const inSolo = soloIndex ? getIndexMaps(soloIndex).attachments.has(hash) : false;
+    const inTeam = teamIndex ? getIndexMaps(teamIndex).attachments.has(hash) : false;
+    return inSolo && !inTeam;
+  }
+
+  private isAllowedPeerAddress(address: string): boolean {
+    const colonIdx = address.lastIndexOf(':');
+    if (colonIdx <= 0) return false;
+    const host = address.slice(0, colonIdx).toLowerCase();
+    const port = Number(address.slice(colonIdx + 1));
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+    if (!/^[a-z0-9.-]+$/.test(host)) return false;
+    if (
+      host === '169.254.169.254' ||
+      host === 'metadata.google.internal' ||
+      host === '0.0.0.0' ||
+      host.startsWith('169.254.')
+    ) {
+      return false;
+    }
+    return true;
   }
 
   public removePeer(address: string): void {

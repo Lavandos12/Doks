@@ -1739,8 +1739,8 @@ input:focus, select:focus, textarea:focus {
   position: absolute;
   top: 0;
   left: 0;
-  width: 10000px;
-  height: 10000px;
+  width: 100%;
+  height: 100%;
   pointer-events: none;
   overflow: visible;
 }
@@ -9221,4 +9221,28 @@ html, body, #app, .app-layout {
 .doks-error-btn.subtle {
   color: #94a3b8;
 }
+
+/* iOS WebKit GPU Memory Safeguard: avoid multi-layer backdrop blur & giant layer promotion OOM reloads */
+@supports (-webkit-touch-callout: none) {
+  .board-transform-layer {
+    will-change: auto !important;
+    backface-visibility: visible !important;
+  }
+
+  .liquid-glass-surface,
+  .miro-creation-dock,
+  .miro-undo-redo-pill,
+  .zoom-hud-pill,
+  .floating-inspector-bar,
+  .floating-edge-pill,
+  .top-right-island,
+  .top-left-brand-pill,
+  .miro-flyout-menu,
+  .miro-flyout-panel,
+  .pdf-page-indicator {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+}
+
 

@@ -32,6 +32,7 @@ export class YjsClient {
   private statusPollTimer?: number;
   private pingInterval?: number;
   private currentScope: WorkspaceScope = 'team';
+  private authBlocked = false;
 
   constructor() {
     if (typeof localStorage !== 'undefined') {
@@ -49,11 +50,28 @@ export class YjsClient {
     const fetchStatus = async () => {
       try {
         const data = await api.getStatus();
+        const wasBlocked = this.authBlocked;
+        this.authBlocked = Boolean(data.passwordRequired && !data.authenticated);
         agentStatus.value = data;
+        if (wasBlocked && !this.authBlocked && !this.isConnected) {
+          this.reconnect();
+        }
       } catch {}
     };
     fetchStatus();
     this.statusPollTimer = window.setInterval(fetchStatus, 4000);
+  }
+
+  public notifyAuthenticated(token?: string): void {
+    if (token) {
+      api.setSessionToken(token);
+    }
+    this.authBlocked = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    this.reconnect();
   }
 
   public switchScope(newScope: WorkspaceScope): void {
@@ -75,10 +93,23 @@ export class YjsClient {
 
   private async initSocket(): Promise<void> {
     if (typeof window === 'undefined') return;
+    if (this.authBlocked) {
+      connectionState.value = 'disconnected';
+      return;
+    }
     connectionState.value = 'connecting';
 
     try {
       await api.ensureAuthenticated();
+      const latestStatus = agentStatus.value || api.getLastStatus();
+      if (latestStatus && !agentStatus.value) {
+        agentStatus.value = latestStatus;
+      }
+      if (this.authBlocked || (latestStatus?.passwordRequired && !latestStatus.authenticated && !api.getSessionToken())) {
+        this.authBlocked = true;
+        connectionState.value = 'disconnected';
+        return;
+      }
       const wsUrl = api.getWsUrl(this.currentScope);
 
       this.socket = new WebSocket(wsUrl);
@@ -141,10 +172,13 @@ export class YjsClient {
   }
 
   private scheduleReconnect(): void {
+    if (this.authBlocked) return;
     if (this.reconnectTimer) return;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = undefined;
-      this.initSocket();
+      if (!this.authBlocked) {
+        this.initSocket();
+      }
     }, 1500);
   }
 

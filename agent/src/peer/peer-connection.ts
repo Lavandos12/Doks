@@ -391,7 +391,7 @@ export class PeerConnection extends EventEmitter {
   private sendImmediate(msg: any): void {
     if (this.socket.readyState !== WebSocket.OPEN) return;
 
-    // Encrypt frame using AEAD AES-256-GCM once authenticated
+    // Encrypt frame using AEAD AES-256-GCM once authenticated — NEVER downgrade to plaintext
     if (this.isAuthenticated && this.trafficKey) {
       try {
         const plaintext = Buffer.from(encodeMessage(msg), 'utf8');
@@ -403,13 +403,14 @@ export class PeerConnection extends EventEmitter {
         // Frame header: [0x44, 0x4F, 0x4B, 0x53][12-byte nonce][16-byte tag + ciphertext]
         const magic = Buffer.from([0x44, 0x4F, 0x4B, 0x53]);
         this.socket.send(Buffer.concat([magic, nonce, encrypted]));
-        return;
       } catch (err) {
-        console.error(`[PeerConnection] Failed to encrypt frame for ${this.remoteAddress}:`, err);
+        console.error(`[PeerConnection] Failed to encrypt frame for ${this.remoteAddress}; closing channel:`, err);
+        this.close();
       }
+      return;
     }
 
-    // Default plaintext encoding for pre-auth / fallback
+    // Default plaintext encoding strictly for pre-auth handshake messages
     this.socket.send(encodeMessage(msg));
   }
 

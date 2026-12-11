@@ -95,9 +95,6 @@ export function useCanvasDropZone({
           const text = await file.text();
           const cleanTitle = file.name.replace(/\.(md|markdown|txt)$/i, '');
           await onCreateNoteAndCard(cleanTitle, text, targetX, targetY);
-        } else if (file.type.startsWith('image/')) {
-          const instantBlobUrl = URL.createObjectURL(file);
-          await onUploadAndCreateMediaCard(file, targetX, targetY, instantBlobUrl);
         } else {
           await onUploadAndCreateMediaCard(file, targetX, targetY);
         }

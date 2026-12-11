@@ -50,6 +50,12 @@ import { BoardSettingsModal } from './board-settings-modal.js';
 import { NoteEditor } from '../notes/editor.js';
 import { MarkdownPreview } from '../notes/markdown-preview.js';
 import { api } from '../../api/client.js';
+import {
+  escapeSvgXml,
+  sanitizeSvgColor,
+  sanitizeSvgPathData,
+  sanitizeSvgNumber,
+} from '../../utils/svgExport.js';
 import { CanvasEdgesLayer, EdgeInspectorBar, EDGE_COLORS, DEFAULT_EDGE_COLOR, type CanvasEdgeModel } from '../CanvasEdgesLayer.js';
 import {
   DOKS_CLIPBOARD_MIME,
@@ -95,6 +101,10 @@ import {
   parseWorkbookFromExtractedText,
   resolvePdfSourceUrl
 } from '../../utils/documentViewer.js';
+import {
+  isConstrainedMobileBrowser,
+  shouldInlineFileDataUrl
+} from '../../utils/mobileMemory.js';
 import { useCanvasDropZone } from '../../hooks/useCanvasDropZone.js';
 import { seedDefaultBoard } from './board-seed.js';
 import { Icon, type IconName } from '../Icons.js';
@@ -986,27 +996,43 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       if (!fn || !tn) return '';
       const p1 = getPortCoord(fn, e.fromSide || 'right');
       const p2 = getPortCoord(tn, e.toSide || 'left');
-      const edgeColor = e.color || '#818cf8';
-      return `<path d="M ${p1.x} ${p1.y} C ${p1.x + 50} ${p1.y}, ${p2.x - 50} ${p2.y}, ${p2.x} ${p2.y}" fill="none" stroke="${edgeColor}" stroke-width="2" />`;
+      const p1x = sanitizeSvgNumber(p1.x);
+      const p1y = sanitizeSvgNumber(p1.y);
+      const p2x = sanitizeSvgNumber(p2.x);
+      const p2y = sanitizeSvgNumber(p2.y);
+      const edgeColor = sanitizeSvgColor(e.color, '#818cf8');
+      return `<path d="M ${p1x} ${p1y} C ${sanitizeSvgNumber(p1x + 50)} ${p1y}, ${sanitizeSvgNumber(p2x - 50)} ${p2y}, ${p2x} ${p2y}" fill="none" stroke="${edgeColor}" stroke-width="2" />`;
     }).filter(Boolean).join('\n');
 
     const nodesSvg = allValid.map((n) => {
+      const nx = sanitizeSvgNumber(n.x);
+      const ny = sanitizeSvgNumber(n.y);
+      const nw = sanitizeSvgNumber(n.w, 200);
+      const nh = sanitizeSvgNumber(n.h, 100);
       if (n.type === 'drawing') {
-        const pathData = n.svgPath || '';
+        const pathData = sanitizeSvgPathData(n.svgPath);
         if (!pathData) return '';
-        const color = n.color || '#818cf8';
-        return `<g transform="translate(${n.x}, ${n.y})"><path d="${pathData}" fill="none" stroke="${color}" stroke-width="${n.strokeWidth || 4}" stroke-linecap="round" stroke-linejoin="round" /></g>`;
+        const color = sanitizeSvgColor(n.color, '#818cf8');
+        const strokeWidth = sanitizeSvgNumber(n.strokeWidth, 4);
+        return `<g transform="translate(${nx}, ${ny})"><path d="${pathData}" fill="none" stroke="${color}" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-linejoin="round" /></g>`;
       }
-      const color = CANVAS_COLORS[n.color || ''] || '#6366f1';
-      const safeText = (n.text || '').replace(/[<>&]/g, '');
+      const color = sanitizeSvgColor(CANVAS_COLORS[n.color || ''] || '#6366f1', '#6366f1');
+      const safeText = escapeSvgXml(n.text || '');
       if (n.type === 'text') {
-        const textColor = n.color && n.color !== 'default' ? (CANVAS_COLORS[n.color] || n.color) : '#f1f5f9';
-        return `<g><text x="${n.x}" y="${n.y + 24}" fill="${textColor}" font-size="${n.fontSize || 16}">${safeText}</text></g>`;
+        const rawTextColor = n.color && n.color !== 'default' ? (CANVAS_COLORS[n.color] || n.color) : '#f1f5f9';
+        const textColor = sanitizeSvgColor(rawTextColor, '#f1f5f9');
+        const fontSize = sanitizeSvgNumber(n.fontSize, 16);
+        return `<g><text x="${nx}" y="${sanitizeSvgNumber(ny + 24)}" fill="${textColor}" font-size="${fontSize}">${safeText}</text></g>`;
       }
-      return `<g><rect x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="8" fill="#181b24" stroke="${color}" stroke-width="2" /><text x="${n.x + 12}" y="${n.y + 24}" fill="#f1f5f9" font-size="14">${safeText}</text></g>`;
+      return `<g><rect x="${nx}" y="${ny}" width="${nw}" height="${nh}" rx="8" fill="#181b24" stroke="${color}" stroke-width="2" /><text x="${sanitizeSvgNumber(nx + 12)}" y="${sanitizeSvgNumber(ny + 24)}" fill="#f1f5f9" font-size="14">${safeText}</text></g>`;
     }).join('\n');
 
-    const svgContent = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${minX - pad} ${minY - pad} ${w} ${h}" width="${w}" height="${h}" style="background:#090a0f;">
+    const safeMinX = sanitizeSvgNumber(minX - pad);
+    const safeMinY = sanitizeSvgNumber(minY - pad);
+    const safeW = sanitizeSvgNumber(w, 400);
+    const safeH = sanitizeSvgNumber(h, 300);
+
+    const svgContent = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${safeMinX} ${safeMinY} ${safeW} ${safeH}" width="${safeW}" height="${safeH}" style="background:#090a0f;">
       <style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }</style>
       ${edgesSvg}
       ${nodesSvg}
@@ -1242,8 +1268,11 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     };
   }, [nodesList]);
 
+  const isMobileMemoryConstrained = useMemo(() => isConstrainedMobileBrowser(), []);
+
   const visibleNodes = useMemo(() => {
-    if (nodesList.length < 40) return nodesList;
+    const cullThreshold = isMobileMemoryConstrained ? 6 : 40;
+    if (nodesList.length < cullThreshold) return nodesList;
     const marginX = (containerSize.width / viewport.zoom) * 0.25;
     const marginY = (containerSize.height / viewport.zoom) * 0.25;
     const left = -viewport.x / viewport.zoom - marginX;
@@ -3084,7 +3113,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       const hasTextPreview = Boolean(data.extractedText);
 
       let fileDataUrl: string | undefined;
-      if (file.size <= 8 * 1024 * 1024) {
+      if (shouldInlineFileDataUrl(file.size, Boolean(data.hash), isPdf)) {
         try {
           fileDataUrl = await new Promise<string>((resolve, reject) => {
             const reader = new FileReader();
@@ -6066,8 +6095,8 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         style={{
           transform: canvasTransform,
           transformOrigin: '0 0',
-          willChange: shouldPromoteCanvasLayer ? 'transform' : 'auto',
-          backfaceVisibility: shouldPromoteCanvasLayer ? 'hidden' : 'visible',
+          willChange: !isMobileMemoryConstrained && shouldPromoteCanvasLayer ? 'transform' : 'auto',
+          backfaceVisibility: !isMobileMemoryConstrained && shouldPromoteCanvasLayer ? 'hidden' : 'visible',
           textRendering: canvasTextRendering,
           ['--canvas-zoom' as any]: String(viewport.zoom),
           ['--inv-zoom' as any]: String(canvasInvZoom)
@@ -6719,9 +6748,9 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                               <span>Export</span>
                             </button>
                           )}
-                          {safeMediaUrl && (
+                          {(pdfPrimaryUrl || safeMediaUrl) && (
                             <a
-                              href={safeMediaUrl}
+                              href={pdfPrimaryUrl || safeMediaUrl}
                               download={node.fileName || 'file'}
                               class="node-file-btn"
                               target="_blank"

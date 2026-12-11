@@ -78,25 +78,35 @@ export class Agent {
 
   public async start(): Promise<void> {
     if (this.r2Storage.isConfigured()) {
+      const targetPath = path.join(path.dirname(this.config.statePath), 'r2-restore.json');
       try {
         const latestKey = 'doks-latest-snapshot.json';
-        const targetPath = path.join(path.dirname(this.config.statePath), 'r2-restore.json');
         const downloaded = await this.r2Storage.downloadFile(latestKey, targetPath);
         if (downloaded && fs.existsSync(targetPath)) {
           const content = fs.readFileSync(targetPath, 'utf8');
           const data = JSON.parse(content);
           if (data && typeof data === 'object') {
+            let restoredCount = 0;
             for (const [docName, b64Update] of Object.entries(data)) {
-              if (typeof b64Update === 'string') {
-                const update = Buffer.from(b64Update, 'base64');
-                this.stateStore.saveUpdate(docName, update);
+              if (typeof b64Update !== 'string' || !b64Update) continue;
+              if (docName.startsWith('solo:') || docName.includes(':solo:')) continue;
+              const update = Buffer.from(b64Update, 'base64');
+              if (update.byteLength > 0) {
+                this.docManager.applyUpdate(docName, new Uint8Array(update), 'r2-restore');
+                restoredCount++;
               }
             }
-            console.log('[R2Storage] Successfully restored remote state snapshot from R2/S3.');
+            if (restoredCount > 0) {
+              console.log(`[R2Storage] Successfully restored ${restoredCount} documents from remote R2/S3 snapshot.`);
+            }
           }
         }
       } catch (err) {
         console.error('[R2Storage] Error restoring from R2:', err);
+      } finally {
+        try {
+          if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
+        } catch {}
       }
     }
 
