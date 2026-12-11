@@ -206,3 +206,78 @@ export function applyScrollDelta(
 
   return el.scrollTop !== prevTop || el.scrollLeft !== prevLeft;
 }
+
+export interface DocumentBodyMouseDownPolicyInput {
+  isOnScrollbar: boolean;
+  isInteractiveTarget: boolean;
+  isAltKey?: boolean;
+}
+
+/**
+ * Decides whether a mousedown inside a scrollable document/note card body
+ * (.md notes, markdown/docx/txt/code files) should stop propagation instead
+ * of bubbling up to initiate board card selection and dragging.
+ *
+ * Returns true ONLY when the user interacts with a scrollbar thumb, clicks an
+ * interactive element (links, checkboxes, buttons, inputs), or holds Alt to
+ * highlight/select text. Normal left-click/drag bubbles so the card moves smoothly.
+ */
+export function shouldDocumentBodyStopMouseDown(input: DocumentBodyMouseDownPolicyInput): boolean {
+  if (input.isOnScrollbar) return true;
+  if (input.isInteractiveTarget) return true;
+  if (input.isAltKey) return true;
+  return false;
+}
+
+const INTERACTIVE_DOC_TARGET_SELECTOR =
+  'a, button, input, textarea, select, option, label, summary, [contenteditable="true"]';
+
+/**
+ * Checks whether an event target inside a rendered document/markdown card is an
+ * interactive control that should receive normal clicks instead of dragging the card.
+ */
+export function isInteractiveDocumentTarget(target: EventTarget | null): boolean {
+  if (!target || typeof (target as HTMLElement).closest !== 'function') return false;
+  return Boolean((target as HTMLElement).closest(INTERACTIVE_DOC_TARGET_SELECTOR));
+}
+
+/**
+ * Shared onMouseDown handler for scrollable document/note card bodies.
+ * Lets normal left-click drags bubble to the parent board node so `.md`, `.txt`,
+ * `.docx`, `.code`, and note cards move seamlessly from anywhere on the card.
+ */
+export function handleScrollableDocBodyMouseDown(e: MouseEvent): void {
+  if (e.button !== 0) return;
+  const container = e.currentTarget as HTMLElement | null;
+  let onScrollbar = false;
+  if (container && typeof container.getBoundingClientRect === 'function') {
+    const rect = container.getBoundingClientRect();
+    onScrollbar = isPointerOnScrollbar({
+      clientX: e.clientX,
+      clientY: e.clientY,
+      rectLeft: rect.left,
+      rectTop: rect.top,
+      rectWidth: rect.width,
+      rectHeight: rect.height,
+      offsetWidth: container.offsetWidth,
+      offsetHeight: container.offsetHeight,
+      clientWidth: container.clientWidth,
+      clientHeight: container.clientHeight,
+      scrollHeight: container.scrollHeight,
+      scrollWidth: container.scrollWidth
+    });
+  }
+
+  const stop = shouldDocumentBodyStopMouseDown({
+    isOnScrollbar: onScrollbar,
+    isInteractiveTarget: isInteractiveDocumentTarget(e.target),
+    isAltKey: Boolean(e.altKey)
+  });
+
+  if (stop) {
+    e.stopPropagation();
+  } else {
+    e.preventDefault();
+  }
+}
+

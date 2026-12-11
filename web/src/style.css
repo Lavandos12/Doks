@@ -2035,6 +2035,21 @@ input:focus, select:focus, textarea:focus {
   font-size: 0.75rem;
   border-bottom: 1px solid var(--border-color);
   gap: 6px;
+  flex-shrink: 0;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.node-meta-stripe:active {
+  cursor: grabbing;
+}
+
+.board-container.is-dragging,
+.board-container.is-dragging * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  cursor: grabbing !important;
 }
 
 .type-text .node-meta-stripe {
@@ -5615,6 +5630,7 @@ button.doks-color-dot.active {
   position: relative;
   box-sizing: border-box;
   overscroll-behavior: contain;
+  cursor: grab;
 }
 
 .node-doc-sheet {

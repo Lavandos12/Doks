@@ -87,7 +87,9 @@ import {
   isPointerOnScrollbar,
   shouldEnableTextareaPointerEvents,
   findScrollableCardElement,
-  applyScrollDelta
+  applyScrollDelta,
+  handleScrollableDocBodyMouseDown,
+  isInteractiveDocumentTarget
 } from '../../utils/canvasScroll.js';
 import { PdfDocumentViewer } from './pdf-document-viewer.js';
 import { ErrorBoundary } from '../ErrorBoundary.js';
@@ -519,6 +521,7 @@ function NoteCardContent({ noteId, scope, fallbackTitle, fontSize }: NoteCardCon
         overflowY: 'auto',
         overflowX: 'hidden',
         userSelect: 'text',
+        cursor: 'grab',
         boxSizing: 'border-box',
         fontSize: fontSize ? `${fontSize}px` : undefined
       }}
@@ -527,7 +530,7 @@ function NoteCardContent({ noteId, scope, fallbackTitle, fontSize }: NoteCardCon
           e.stopPropagation();
         }
       }}
-      onMouseDown={(e) => e.stopPropagation()}
+      onMouseDown={(e) => handleScrollableDocBodyMouseDown(e as unknown as MouseEvent)}
     >
       <MarkdownPreview content={content || `# ${fallbackTitle}`} />
     </div>
@@ -4477,6 +4480,11 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       }
     }
 
+    // Prevent native text selection / HTML5 text drag from hijacking canvas node dragging
+    if (!isInteractiveDocumentTarget(e.target) && typeof (e as MouseEvent).preventDefault === 'function') {
+      (e as MouseEvent).preventDefault();
+    }
+
     setDragState({
       startX: e.clientX,
       startY: e.clientY,
@@ -6519,6 +6527,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                   <button
                     class="node-open-note-btn"
                     title={t('notes.edit')}
+                    onMouseDown={(e) => e.stopPropagation()}
                     onClick={(e) => {
                       e.stopPropagation();
                       if (node.noteId) {
@@ -6543,7 +6552,14 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
 
                   if (isDeleted) {
                     return (
-                      <div class="note-card-deleted-view" onMouseDown={(e) => e.stopPropagation()}>
+                      <div
+                        class="note-card-deleted-view"
+                        onMouseDown={(e) => {
+                          if (isInteractiveDocumentTarget(e.target)) {
+                            e.stopPropagation();
+                          }
+                        }}
+                      >
                         <span class="deleted-label">{t('canvas.note_deleted')}</span>
                         {node.noteId && (
                           <button
@@ -6864,7 +6880,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                                 e.stopPropagation();
                               }
                             }}
-                            onMouseDown={(e) => e.stopPropagation()}
+                            onMouseDown={(e) => handleScrollableDocBodyMouseDown(e as unknown as MouseEvent)}
                           >
                             <div
                               class="node-doc-sheet"
@@ -7143,7 +7159,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                                     e.stopPropagation();
                                   }
                                 }}
-                                onMouseDown={(e) => e.stopPropagation()}
+                                onMouseDown={(e) => handleScrollableDocBodyMouseDown(e as unknown as MouseEvent)}
                               >
                                 <div class="node-code-doc-table">
                                   {codeLines.map((lineText, lIdx) => (
@@ -7166,7 +7182,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                                     e.stopPropagation();
                                   }
                                 }}
-                                onMouseDown={(e) => e.stopPropagation()}
+                                onMouseDown={(e) => handleScrollableDocBodyMouseDown(e as unknown as MouseEvent)}
                               >
                                 <pre
                                   class="node-doc-sheet node-plaintext-sheet"
@@ -7190,7 +7206,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                                   e.stopPropagation();
                                 }
                               }}
-                              onMouseDown={(e) => e.stopPropagation()}
+                              onMouseDown={(e) => handleScrollableDocBodyMouseDown(e as unknown as MouseEvent)}
                             >
                               <div
                                 class="node-doc-sheet"
