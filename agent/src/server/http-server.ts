@@ -33,7 +33,9 @@ import {
   type WorkspaceScope,
   generateAiContext,
   type AiExportOptions,
-  boardToJSONCanvas
+  boardToJSONCanvas,
+  decodeTextBuffer,
+  isPlainTextFileName
 } from '@doks/shared';
 import { DocManager } from '../storage/doc-manager.js';
 import { PeerService } from '../peer/peer-service.js';
@@ -187,13 +189,24 @@ export class AgentHttpServer {
       this.fastify.register(fastifyStatic, {
         root: this.webDistPath,
         prefix: '/',
-        setHeaders: (reply, pathName) => {
-          if (pathName.endsWith('.html') || pathName === '/' || pathName === '') {
-            reply.header('Cache-Control', 'no-cache, no-store, must-revalidate');
-            reply.header('Pragma', 'no-cache');
-            reply.header('Expires', '0');
-          } else if (pathName.startsWith('/assets/')) {
-            reply.header('Cache-Control', 'public, max-age=31536000, immutable');
+        setHeaders: (reply: any, pathName: string) => {
+          const normalized = pathName.replace(/\\/g, '/');
+          if (normalized.endsWith('.html') || normalized === '/' || normalized === '') {
+            if (typeof reply.setHeader === 'function') {
+              reply.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+              reply.setHeader('Pragma', 'no-cache');
+              reply.setHeader('Expires', '0');
+            } else {
+              reply.header('Cache-Control', 'no-cache, no-store, must-revalidate');
+              reply.header('Pragma', 'no-cache');
+              reply.header('Expires', '0');
+            }
+          } else if (normalized.includes('/assets/')) {
+            if (typeof reply.setHeader === 'function') {
+              reply.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            } else {
+              reply.header('Cache-Control', 'public, max-age=31536000, immutable');
+            }
           }
         }
       });
@@ -239,7 +252,7 @@ export class AgentHttpServer {
       if (!reply.hasHeader('Content-Security-Policy')) {
         reply.header(
           'Content-Security-Policy',
-          "default-src 'self'; script-src 'self' 'unsafe-inline'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; frame-src 'self' blob: data:; object-src 'self' blob: data:; connect-src 'self' ws: wss:;"
+          "default-src 'self'; script-src 'self' 'unsafe-inline' blob:; worker-src 'self' blob:; child-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; media-src 'self' data: blob:; frame-src 'self' blob: data:; object-src 'self' blob: data:; connect-src 'self' ws: wss: blob: data:;"
         );
       }
     });
@@ -262,22 +275,42 @@ export class AgentHttpServer {
         return;
       }
 
+      const rawUrlPath = req.url.split('?')[0];
+      const isStaticPublicGet =
+        (req.method === 'GET' || req.method === 'HEAD') &&
+        (rawUrlPath === '/' ||
+          rawUrlPath.startsWith('/b/') ||
+          rawUrlPath.startsWith('/assets/') ||
+          rawUrlPath === '/favicon.svg');
+
       // Cross-Origin check (1.2)
+      // Note: iOS WebKit / WKWebView (Safari, Chrome iOS, Google App) can emit `Origin: null`
+      // on same-origin module/static GET requests in sandboxed/in-app contexts. Allow opaque
+      // `Origin: null` strictly for read-only public static asset fetches while enforcing full
+      // Origin validation on all API, WebSocket, and mutating requests.
       const origin = req.headers.origin;
       if (origin) {
-        try {
-          const originUrl = new URL(origin);
-          const originHost = originUrl.hostname.toLowerCase();
-          const isCloudflareOrigin = this.bridgeService.getStatus().enabled && originHost.endsWith('.trycloudflare.com');
-          const isAllowed = originUrl.host === host || this.isAllowedHost(originHost) || isCloudflareOrigin;
+        if (origin === 'null' && isStaticPublicGet) {
+          // Safe read-only static asset fetch from iOS WKWebView opaque origin
+        } else {
+          try {
+            const originUrl = new URL(origin);
+            const originHost = originUrl.hostname.toLowerCase();
+            const isCloudflareOrigin = this.bridgeService.getStatus().enabled && originHost.endsWith('.trycloudflare.com');
+            const isAllowed =
+              originUrl.host === host ||
+              originUrl.host === effectiveHost ||
+              this.isAllowedHost(originHost) ||
+              isCloudflareOrigin;
 
-          if (!isAllowed) {
+            if (!isAllowed) {
+              reply.code(403).send({ error: 'Forbidden: Invalid Origin header' });
+              return;
+            }
+          } catch {
             reply.code(403).send({ error: 'Forbidden: Invalid Origin header' });
             return;
           }
-        } catch {
-          reply.code(403).send({ error: 'Forbidden: Invalid Origin header' });
-          return;
         }
       }
 
@@ -339,8 +372,10 @@ export class AgentHttpServer {
         urlPath.startsWith('/assets/') ||
         urlPath === '/favicon.svg';
 
-      // Auto-issue session cookie on any web visit if not in viewer mode and no team password configured
-      if (!isViewer && !req.cookies?.doks_session && !req.cookies?.doks_peer) {
+      const isImmutableStaticAsset = urlPath.startsWith('/assets/') || urlPath === '/favicon.svg';
+
+      // Auto-issue session cookie on document/API visits (skip immutable static assets so iOS Safari caches them cleanly)
+      if (!isViewer && !isImmutableStaticAsset && !req.cookies?.doks_session && !req.cookies?.doks_peer) {
         if (!configuredPassword) {
           const tokenToIssue = isLoopback ? this.sessionToken : this.peerSessionToken;
           const cookieName = isLoopback ? 'doks_session' : 'doks_peer';
@@ -411,6 +446,7 @@ export class AgentHttpServer {
     const [o1, o2, o3, o4] = [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10), parseInt(m[4], 10)];
     if (o1 > 255 || o2 > 255 || o3 > 255 || o4 > 255) return false;
     if (o1 === 10) return true;
+    if (o1 === 100 && o2 >= 64 && o2 <= 127) return true; // Tailscale / CGNAT 100.64.0.0/10
     if (o1 === 172 && o2 >= 16 && o2 <= 31) return true;
     if (o1 === 192 && o2 === 168) return true;
     if (o1 === 26) return true; // Radmin VPN 26.0.0.0/8
@@ -423,6 +459,18 @@ export class AgentHttpServer {
     if (lower === '127.0.0.1' || lower === 'localhost' || lower === '::1' || lower === '[::1]') return true;
     if (this.isPrivateIPv4(lower)) return true;
     if (AgentHttpServer.CLOUD_DOMAIN_REGEX.test(lower)) return true;
+    if (this.bridgeService.getStatus().enabled && lower.endsWith('.trycloudflare.com')) return true;
+    const envAllowed = process.env.DOKS_ALLOWED_HOSTS || '';
+    if (envAllowed) {
+      const allowedList = envAllowed.split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
+      if (allowedList.includes(lower)) return true;
+    }
+    const publicUrl = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || '';
+    if (publicUrl) {
+      try {
+        if (new URL(publicUrl).hostname.toLowerCase() === lower) return true;
+      } catch {}
+    }
     if (this.config.bindAddress && this.config.bindAddress !== 'auto' && this.config.bindAddress !== '0.0.0.0') {
       if (lower === this.config.bindAddress.toLowerCase()) return true;
     }
@@ -1412,10 +1460,8 @@ export class AgentHttpServer {
             text = extractTextFromOdf(buf);
           } else if (lowerName.endsWith('.pdf') || att.mimeType === 'application/pdf') {
             text = extractTextFromPdfBuffer(buf);
-          } else if (
-            /\.(txt|md|markdown|mdx|json|js|mjs|cjs|jsx|ts|tsx|py|html|htm|css|scss|xml|yaml|yml|toml|ini|sh|sql|log)$/i.test(lowerName)
-          ) {
-            text = buf.toString('utf8');
+          } else if (isPlainTextFileName(att.fileName, att.mimeType)) {
+            text = decodeTextBuffer(buf);
           }
           if (text) {
             this.attachmentManager.updateExtractedText(att.hash, text);

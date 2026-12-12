@@ -11,9 +11,9 @@ describe('v79 Markdown Document Systems: Full Content Ingestion, Reactivity & Ca
   const dropZoneSrc = fs.readFileSync(dropZonePath, 'utf8');
 
   describe('1. File Drop Zone Ingestion', () => {
-    it('should detect .md, .markdown, and .txt files and read full text', () => {
-      expect(dropZoneSrc).toContain("lower.endsWith('.md') || lower.endsWith('.markdown') || lower.endsWith('.txt')");
-      expect(dropZoneSrc).toContain('const text = await file.text();');
+    it('should detect .md and .markdown files and read full decoded text', () => {
+      expect(dropZoneSrc).toContain("lower.endsWith('.md') || lower.endsWith('.markdown')");
+      expect(dropZoneSrc).toContain('decodeTextBuffer(await file.arrayBuffer())');
       expect(dropZoneSrc).toContain('await onCreateNoteAndCard(cleanTitle, text, targetX, targetY);');
     });
   });
@@ -45,7 +45,7 @@ describe('v79 Markdown Document Systems: Full Content Ingestion, Reactivity & Ca
     });
 
     it('should find existing note with same title to heal/update rather than creating duplicate', () => {
-      expect(canvasSrc).toContain('maps.notes.forEach((meta, id) => {');
+      expect(canvasSrc).toContain('scopedNotesMap.forEach((meta, id) => {');
       expect(canvasSrc).toContain('if (!meta.deleted && meta.title === title) {');
     });
 

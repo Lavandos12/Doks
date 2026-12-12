@@ -1,4 +1,5 @@
 import { useState, useCallback } from 'preact/hooks';
+import { decodeTextBuffer } from '@doks/shared';
 import { t } from '../i18n/index.js';
 import type { JSX } from 'preact';
 
@@ -91,9 +92,9 @@ export function useCanvasDropZone({
         const targetY = Math.round(basePt.y - CARD_H / 2 + row * (CARD_H + GAP));
 
         const lower = file.name.toLowerCase();
-        if (lower.endsWith('.md') || lower.endsWith('.markdown') || lower.endsWith('.txt')) {
-          const text = await file.text();
-          const cleanTitle = file.name.replace(/\.(md|markdown|txt)$/i, '');
+        if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
+          const text = decodeTextBuffer(await file.arrayBuffer());
+          const cleanTitle = file.name.replace(/\.(md|markdown)$/i, '');
           await onCreateNoteAndCard(cleanTitle, text, targetX, targetY);
         } else {
           await onUploadAndCreateMediaCard(file, targetX, targetY);

@@ -14,7 +14,9 @@ import {
   type BoardEdgeData,
   type BoardNodeType,
   type WorkspaceScope,
-  boardToJSONCanvas
+  boardToJSONCanvas,
+  decodeTextBuffer,
+  isPlainTextFileName
 } from '@doks/shared';
 import { yjsClient, agentStatus, connectionState } from '../../state/yjs-client.js';
 import {
@@ -28,6 +30,7 @@ import {
   setScope,
   convertBoardScope,
   maps,
+  soloMaps,
   teamMaps,
   restoreNote,
   createNote,
@@ -47,9 +50,9 @@ import {
 } from '../../state/app-state.js';
 import { CreateBoardModal } from './create-board-modal.js';
 import { BoardSettingsModal } from './board-settings-modal.js';
-import { NoteEditor } from '../notes/editor.js';
 import { MarkdownPreview } from '../notes/markdown-preview.js';
 import { api } from '../../api/client.js';
+import { safeGetLocal, safeGetSession, safeSetSession, safeCopyText } from '../../utils/safeStorage.js';
 import {
   escapeSvgXml,
   sanitizeSvgColor,
@@ -212,22 +215,22 @@ interface RemoteCursor {
 
 const getLocalCollaborator = () => {
   if (typeof window === 'undefined') return { name: 'User', color: '#8b5cf6' };
-  let name = localStorage.getItem('doks_display_name') || localStorage.getItem('doks_member_name');
+  let name = safeGetLocal('doks_display_name') || safeGetLocal('doks_member_name');
   if (!name || name === 'You') {
-    let guestId = sessionStorage.getItem('doks_guest_id');
+    let guestId = safeGetSession('doks_guest_id');
     if (!guestId) {
       guestId = Math.floor(100 + Math.random() * 900).toString();
-      sessionStorage.setItem('doks_guest_id', guestId);
+      safeSetSession('doks_guest_id', guestId);
     }
     name = `Collaborator #${guestId}`;
   }
-  let color = localStorage.getItem('doks_cursor_color') || localStorage.getItem('doks_member_color');
+  let color = safeGetLocal('doks_cursor_color') || safeGetLocal('doks_member_color');
   if (!color) {
     const PALETTE = ['#8b5cf6', '#ec4899', '#3b82f6', '#10b981', '#f59e0b', '#06b6d4', '#f97316'];
-    let savedColor = sessionStorage.getItem('doks_guest_color');
+    let savedColor = safeGetSession('doks_guest_color');
     if (!savedColor) {
       savedColor = PALETTE[Math.floor(Math.random() * PALETTE.length)];
-      sessionStorage.setItem('doks_guest_color', savedColor);
+      safeSetSession('doks_guest_color', savedColor);
     }
     color = savedColor;
   }
@@ -1568,17 +1571,25 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
 
   const onCreateNoteAndCard = useCallback(
     async (title: string, markdown: string, x: number, y: number) => {
+      const scopedNotesMap = effectiveScope === 'solo' ? soloMaps.notes : teamMaps.notes;
       let existingNoteId: string | null = null;
-      maps.notes.forEach((meta, id) => {
+      scopedNotesMap.forEach((meta, id) => {
         if (!meta.deleted && meta.title === title) {
           existingNoteId = id;
         }
       });
 
-      const noteId = existingNoteId || createNote(title, null);
-      const noteDoc = yjsClient.getOrCreateDoc(getScopedNoteDocName(effectiveScope, noteId));
-      const yText = noteDoc.getText('text');
-      if (markdown) {
+      const noteId =
+        existingNoteId ||
+        createNote(title, null, {
+          scope: effectiveScope,
+          shouldOpenTab: false,
+          initialContent: markdown || `# ${title}\n\n`
+        });
+
+      if (existingNoteId && markdown) {
+        const noteDoc = yjsClient.getOrCreateDoc(getScopedNoteDocName(effectiveScope, noteId));
+        const yText = noteDoc.getText('text');
         noteDoc.transact(() => {
           if (yText.length > 0) {
             yText.delete(0, yText.length);
@@ -3186,7 +3197,13 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       const nodeMap = new Y.Map();
       const isImage = (data.mimeType || fileType || '').startsWith('image/') && !((data.mimeType || '').includes('svg'));
       const isPdf = (data.mimeType || '').includes('pdf') || fileName.toLowerCase().endsWith('.pdf');
-      const hasTextPreview = Boolean(data.extractedText);
+      const isPlainTextDoc = !isImage && !isPdf && isPlainTextFileName(fileName, data.mimeType || fileType);
+      const localDecodedText = isPlainTextDoc ? decodeTextBuffer(buffer) : undefined;
+      const resolvedExtractedText =
+        typeof data.extractedText === 'string' && data.extractedText.length > 0
+          ? data.extractedText
+          : localDecodedText;
+      const hasTextPreview = Boolean(resolvedExtractedText && resolvedExtractedText.length > 0);
 
       let fileDataUrl: string | undefined;
       if (shouldInlineFileDataUrl(file.size, Boolean(data.hash), isPdf)) {
@@ -3287,11 +3304,11 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
           text: fileName,
           fileHash: data.hash,
           fileName,
-          extractedText: data.extractedText,
+          extractedText: resolvedExtractedText,
           fileDataUrl,
           imageUrl: fileDataUrl || `/api/attachments/${data.hash}`,
           uploaderOrigin: window.location.origin,
-          showPreview: hasTextPreview || isPdf,
+          showPreview: hasTextPreview || isPdf || isPlainTextDoc,
           author: effectiveScope === 'team' ? (agentStatus.value?.memberName || '') : '',
           done: false,
           z: 2,
@@ -4841,7 +4858,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
               class="miro-scope-action-btn"
               onClick={() => {
                 const url = `${window.location.origin}/b/${boardId}`;
-                navigator.clipboard.writeText(url);
+                safeCopyText(url);
                 showToast(t('common.copied'), 'success');
               }}
               title="Copy collaborative board link"
@@ -5647,12 +5664,14 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                   ref={fileAttachmentInputRef}
                   style={{ display: 'none' }}
                   onChange={(e) => {
-                    const file = (e.target as HTMLInputElement).files?.[0];
+                    const inputEl = e.target as HTMLInputElement;
+                    const file = inputEl.files?.[0];
                     if (file) {
                       const centerX = (window.innerWidth / 2 - viewport.x) / viewport.zoom;
                       const centerY = (window.innerHeight / 2 - viewport.y) / viewport.zoom;
                       handleUploadFileToBoard(file, centerX - 100, centerY - 80);
                     }
+                    inputEl.value = '';
                   }}
                 />
               </div>
@@ -6623,8 +6642,11 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
               {/* Node Content */}
               {isNote ? (
                 (() => {
-                  const noteMeta = node.noteId ? maps.notes.get(node.noteId) : null;
-                  const isDeleted = !noteMeta || noteMeta.deleted;
+                  const scopedNotesMap = effectiveScope === 'solo' ? soloMaps.notes : teamMaps.notes;
+                  const noteMeta = node.noteId
+                    ? (scopedNotesMap.get(node.noteId) || maps.notes.get(node.noteId))
+                    : null;
+                  const isDeleted = Boolean(noteMeta?.deleted);
 
                   if (isDeleted) {
                     return (
@@ -6738,9 +6760,11 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                     e.stopPropagation();
                     const noteTitle = (node.fileName || node.text || t('canvas.document')).replace(/\.[^/.]+$/, '');
                     const noteContent = node.extractedText || `# ${noteTitle}\n\n`;
-                    const noteId = createNote(noteTitle, null);
-                    const noteDoc = yjsClient.getOrCreateDoc(getScopedNoteDocName(effectiveScope, noteId));
-                    noteDoc.getText('text').insert(0, noteContent);
+                    const noteId = createNote(noteTitle, null, {
+                      scope: effectiveScope,
+                      shouldOpenTab: false,
+                      initialContent: noteContent
+                    });
                     openTab('note', noteId, noteTitle);
                     ensureSplitTabs();
                     setWorkspaceMode('split');
@@ -7269,7 +7293,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                             !settledEmptyHashes[node.fileHash]
                           );
 
-                          if (!hasText && (docKind === 'binary' || !isStillExtracting)) {
+                          if (!hasText && docKind !== 'plaintext' && (docKind === 'binary' || !isStillExtracting)) {
                             return (
                               <div
                                 class="node-binary-preview"
@@ -7322,7 +7346,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                             );
                           }
 
-                          if (docKind === 'plaintext' && hasText) {
+                          if (docKind === 'plaintext' && (hasText || !isStillExtracting)) {
                             return (
                               <div
                                 class="node-doc-page-container scrollable-card-content"
@@ -7338,10 +7362,11 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                                   style={{
                                     fontSize: `${docSheetLayout.fontSizePx}px`,
                                     lineHeight: docSheetLayout.lineHeight,
-                                    padding: `${docSheetLayout.padY}px ${docSheetLayout.padX}px`
+                                    padding: `${docSheetLayout.padY}px ${docSheetLayout.padX}px`,
+                                    color: hasText ? undefined : '#64748b'
                                   }}
                                 >
-                                  {node.extractedText}
+                                  {hasText ? node.extractedText : '(Empty text file)'}
                                 </pre>
                               </div>
                             );
@@ -7868,7 +7893,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                             type="button"
                             class="code-copy-btn"
                             onClick={() => {
-                              navigator.clipboard.writeText(node.text || '');
+                              safeCopyText(node.text || '');
                               showToast(t('widget.code_copied'));
                             }}
                             title={t("widget.copy_code")}

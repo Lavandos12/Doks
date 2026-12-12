@@ -4,6 +4,7 @@ export * from './protocol.js';
 export * from './canvas.js';
 export * from './importers.js';
 export * from './ai-context.js';
+export * from './text-decoder.js';
 export {
   type Transport,
   type TransportConnection,

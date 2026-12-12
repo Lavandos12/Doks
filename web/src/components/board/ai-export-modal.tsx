@@ -5,6 +5,7 @@ import type { AiExportResult } from '@doks/shared';
 import { api } from '../../api/client.js';
 import { currentScope } from '../../state/app-state.js';
 import { t } from '../../i18n/index.js';
+import { safeCopyText } from '../../utils/safeStorage.js';
 
 interface AiExportModalProps {
   boardId: string;
@@ -66,7 +67,7 @@ export function AiExportModal({ boardId, selectedNodeIds = [], onClose }: AiExpo
 
   const handleCopy = () => {
     if (!result?.markdown) return;
-    navigator.clipboard.writeText(result.markdown);
+    safeCopyText(result.markdown);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };

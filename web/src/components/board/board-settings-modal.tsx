@@ -17,6 +17,7 @@ import {
 import { Icon } from '../../ui/icons.js';
 import { showToast } from '../../ui/toast.js';
 import { t } from '../../i18n/index.js';
+import { safeCopyText } from '../../utils/safeStorage.js';
 
 export interface BoardSettingsModalProps {
   isOpen: boolean;
@@ -100,7 +101,7 @@ export function BoardSettingsModal({
     : `http://127.0.0.1:4780/b/${boardId}`;
 
   const handleCopyLink = () => {
-    navigator.clipboard.writeText(browserLink);
+    safeCopyText(browserLink);
     setCopiedLink(true);
     showToast('Board link copied', 'success');
     setTimeout(() => setCopiedLink(false), 2000);

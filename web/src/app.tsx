@@ -11,18 +11,23 @@ import {
   openTabs,
   boards,
   allBoards,
+  allTrashBoards,
   theme,
   isImportWizardOpen,
   agentStatus,
+  statusError,
   isViewerMode,
   setViewerMode,
   selectBoardWithScope,
   TEAM_MAIN_BOARD_ID,
   SOLO_MAIN_BOARD_ID,
   soloMaps,
+  teamMaps,
   currentScope,
   yjsClient
 } from './state/app-state.js';
+import { resolveActiveBoardId } from './utils/boardSelection.js';
+import { safeGetLocal, safeSetLocal, safeReplaceUrlPath } from './utils/safeStorage.js';
 import { PasswordModal } from './components/layout/password-modal.js';
 import { api } from './api/client.js';
 import { TopRightBar } from './components/layout/top-right-bar.js';
@@ -34,11 +39,49 @@ import { ImportWizardModal } from './components/board/import-wizard-modal.js';
 import { AiExportModal } from './components/board/ai-export-modal.js';
 import { DialogContainer } from './ui/dialogs.js';
 import { ToastContainer } from './ui/toast.js';
-import { NoteEditor } from './components/notes/editor.js';
 import { BoardCanvas } from './components/board/board-canvas.js';
 import { ErrorBoundary } from './components/ErrorBoundary.js';
 import { showToast } from './ui/toast.js';
 import { t } from './i18n/index.js';
+
+function LazyNoteEditor({ noteId }: { noteId: string }) {
+  const [EditorComp, setEditorComp] = useState<any>(null);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    import('./components/notes/editor.js')
+      .then((mod) => {
+        if (active) setEditorComp(() => mod.NoteEditor);
+      })
+      .catch((err) => {
+        if (active) setLoadErr(err?.message || 'Failed to load editor');
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  if (loadErr) {
+    return (
+      <div class="doks-error-boundary">
+        <div class="doks-error-boundary-card">
+          <div class="doks-error-boundary-title">Editor failed to load</div>
+          <div class="doks-error-boundary-detail">{loadErr}</div>
+        </div>
+      </div>
+    );
+  }
+  if (!EditorComp) {
+    return (
+      <div class="doks-auth-loading">
+        <div class="doks-auth-spinner" />
+        <span>Loading editor...</span>
+      </div>
+    );
+  }
+  return <EditorComp noteId={noteId} />;
+}
 
 export function App() {
   const [isAiExportOpen, setIsAiExportOpen] = useState(false);
@@ -96,38 +139,33 @@ export function App() {
     return () => window.removeEventListener('keydown', handleGlobalEscape);
   }, [isSettingsOpen, isHistoryOpen, isAiExportOpen, isNetworkOpen, isBridgeOpen, isNotesOpen]);
   const [gridType, setGridType] = useState<'dots' | 'lines' | 'none'>(() => {
-    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('doks_grid_type') : null;
+    const saved = safeGetLocal('doks_grid_type');
     return (saved === 'dots' || saved === 'lines' || saved === 'none') ? (saved as any) : 'lines';
   });
   const [snapToGrid, setSnapToGrid] = useState(false);
 
   const handleSetGridType = (nextType: 'dots' | 'lines' | 'none') => {
     setGridType(nextType);
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem('doks_grid_type', nextType);
-    }
+    safeSetLocal('doks_grid_type', nextType);
   };
 
   const activeTab = openTabs.value.find((t) => t.id === activeTabId.value);
   const splitTab = isSplitView.value ? openTabs.value.find((t) => t.id === splitTabId.value) : null;
   const isSplitMode = Boolean(isSplitView.value && splitTab);
 
-  // Fallback board ID: ensure activeBoardId actually exists in allBoards and is not deleted
-  const activeBoardId = (() => {
-    if (activeTab?.type === 'board') {
-      const exists = allBoards.value.some((b) => b.id === activeTab.id && !b.deleted);
-      if (exists) return activeTab.id;
-    }
-    const isCloud = typeof window !== 'undefined' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
-    const activeInScope = allBoards.value.find((b) => (b.scope || 'solo') === currentScope.value && !b.deleted);
-    if (activeInScope) return activeInScope.id;
-
-    const anyValid = allBoards.value.find((b) => !b.deleted);
-    if (anyValid) return anyValid.id;
-
-    const canonicalId = isCloud ? TEAM_MAIN_BOARD_ID : SOLO_MAIN_BOARD_ID;
-    return canonicalId;
-  })();
+  // Resolve active board ID without snapping back to Shared Team Canvas when a note tab opens
+  // or while the remote board list is still hydrating on reload.
+  const deletedBoardIds = new Set(allTrashBoards.value.map((b) => b.id));
+  const activeBoardId = resolveActiveBoardId({
+    activeTab,
+    selectedBoardId: selectedBoardId.value,
+    allBoards: allBoards.value,
+    deletedBoardIds,
+    currentScope: currentScope.value,
+    isCloudHost: typeof window !== 'undefined' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1',
+    teamMainBoardId: TEAM_MAIN_BOARD_ID,
+    soloMainBoardId: SOLO_MAIN_BOARD_ID
+  });
 
   const currentBoard = allBoards.value.find((b) => b.id === activeBoardId) || boards.value.find((b) => b.id === activeBoardId);
   const openBoardTitle = (currentBoard?.title || (activeTab?.type === 'board' ? activeTab.title : '') || '').trim();
@@ -139,8 +177,15 @@ export function App() {
     const requestedBoardId = pathMatch ? pathMatch[1] : (queryMatch || null);
 
     if (requestedBoardId) {
-      const isSolo = soloMaps.boards.has(requestedBoardId);
-      selectBoardWithScope(requestedBoardId, isSolo ? 'solo' : 'team', isSolo ? 'Personal Board' : 'Shared Board');
+      const isKnownSolo = soloMaps.boards.has(requestedBoardId) || requestedBoardId === SOLO_MAIN_BOARD_ID;
+      const isKnownTeam = teamMaps.boards.has(requestedBoardId) || requestedBoardId === TEAM_MAIN_BOARD_ID;
+      const targetScope = isKnownSolo ? 'solo' : (isKnownTeam ? 'team' : currentScope.value);
+      const existingMeta = (targetScope === 'solo' ? soloMaps.boards : teamMaps.boards).get(requestedBoardId);
+      selectBoardWithScope(
+        requestedBoardId,
+        targetScope,
+        existingMeta?.title || (targetScope === 'solo' ? 'Personal Board' : 'Shared Board')
+      );
     } else {
       const isCloud = window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
       const targetScope = isCloud ? 'team' : 'solo';
@@ -162,7 +207,7 @@ export function App() {
       const newPath = `/b/${activeBoardId}`;
       if (window.location.pathname !== newPath) {
         const fullUrl = `${newPath}${window.location.search}${window.location.hash}`;
-        window.history.replaceState(null, '', fullUrl);
+        safeReplaceUrlPath(fullUrl);
       }
     }
   }, [activeBoardId]);
@@ -248,8 +293,45 @@ export function App() {
           <div
             class="password-gate-backdrop"
             style={{ width: '100%', height: '100%', background: '#0b0d14' }}
-            aria-hidden="true"
-          />
+            aria-hidden={isPasswordLocked ? 'true' : undefined}
+          >
+            {isAuthPending && !isPasswordLocked && (
+              <div class="doks-auth-loading" data-testid="auth-pending-state">
+                {statusError.value ? (
+                  <div class="doks-error-boundary-card">
+                    <div class="doks-error-boundary-title">Connection interrupted</div>
+                    <p class="doks-error-boundary-desc">
+                      Could not reach the workspace server. Check your network and try again.
+                    </p>
+                    <div class="doks-error-boundary-detail">{statusError.value}</div>
+                    <div class="doks-error-boundary-actions">
+                      <button
+                        type="button"
+                        class="doks-error-btn primary"
+                        onClick={() => yjsClient.retryStatusBootstrap()}
+                      >
+                        Retry
+                      </button>
+                      <button
+                        type="button"
+                        class="doks-error-btn"
+                        onClick={() => {
+                          if (typeof window !== 'undefined') window.location.reload();
+                        }}
+                      >
+                        Reload page
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div class="doks-auth-spinner" />
+                    <span>Connecting to workspace...</span>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         ) : isSplitMode ? (
           <div class="split-view-container app-split-container">
             <div class="split-pane primary">
@@ -266,7 +348,7 @@ export function App() {
             <div class="split-pane secondary">
               {splitTab && splitTab.type === 'note' ? (
                 <ErrorBoundary key={`eb-note-${splitTab.id}`} section="note-secondary">
-                  <NoteEditor key={`note-${splitTab.id}`} noteId={splitTab.id} />
+                  <LazyNoteEditor key={`note-${splitTab.id}`} noteId={splitTab.id} />
                 </ErrorBoundary>
               ) : (
                 <ErrorBoundary key={`eb-secondary-${splitTab?.id || activeBoardId}`} section="board-secondary">

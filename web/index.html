@@ -12,9 +12,152 @@
     <meta http-equiv="Expires" content="0" />
     <title>Doks</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <style>@keyframes doksSpin{to{transform:rotate(360deg)}}</style>
+    <script>
+      (function () {
+        // 1. Synchronous ES5 pre-module polyfills for iOS Safari / Chrome iOS / WKWebView
+        try {
+          if (typeof Object.hasOwn !== 'function') {
+            Object.hasOwn = function (obj, prop) {
+              return Object.prototype.hasOwnProperty.call(Object(obj), prop);
+            };
+          }
+          if (typeof Array.prototype.at !== 'function') {
+            Object.defineProperty(Array.prototype, 'at', {
+              configurable: true,
+              writable: true,
+              value: function (n) {
+                n = Math.trunc(n) || 0;
+                if (n < 0) n += this.length;
+                if (n < 0 || n >= this.length) return undefined;
+                return this[n];
+              }
+            });
+          }
+          if (typeof String.prototype.replaceAll !== 'function') {
+            Object.defineProperty(String.prototype, 'replaceAll', {
+              configurable: true,
+              writable: true,
+              value: function (s, r) {
+                return s instanceof RegExp ? this.replace(s, r) : this.split(String(s)).join(String(r));
+              }
+            });
+          }
+          if (typeof Promise !== 'undefined' && typeof Promise.withResolvers !== 'function') {
+            Promise.withResolvers = function () {
+              var res, rej;
+              var p = new this(function (resolve, reject) { res = resolve; rej = reject; });
+              return { promise: p, resolve: res, reject: rej };
+            };
+          }
+          if (typeof crypto !== 'undefined' && typeof crypto.randomUUID !== 'function') {
+            var fallbackUuid = function () {
+              var b = new Uint8Array(16);
+              if (typeof crypto.getRandomValues === 'function') {
+                crypto.getRandomValues(b);
+              } else {
+                for (var i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
+              }
+              b[6] = (b[6] & 0x0f) | 0x40;
+              b[8] = (b[8] & 0x3f) | 0x80;
+              var h = '';
+              for (var j = 0; j < 16; j++) h += (b[j] < 16 ? '0' : '') + b[j].toString(16);
+              return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+            };
+            try {
+              Object.defineProperty(crypto, 'randomUUID', { configurable: true, writable: true, value: fallbackUuid });
+            } catch (e) {
+              try { crypto.randomUUID = fallbackUuid; } catch (e2) {}
+            }
+          }
+          if (typeof window.structuredClone !== 'function') {
+            window.structuredClone = function (val) {
+              if (val === null || typeof val !== 'object') return val;
+              if (val instanceof Uint8Array) return new Uint8Array(val);
+              return JSON.parse(JSON.stringify(val));
+            };
+          }
+        } catch (e) {}
+
+        // 2. Boot failure guard: never leave iOS Safari/Chrome stuck on a blank screen
+        window.__DOKS_BOOTED__ = false;
+        window.__DOKS_SHOW_BOOT_ERROR__ = function (detail) {
+          if (window.__DOKS_BOOTED__) return;
+          var renderErr = function () {
+            if (window.__DOKS_BOOTED__) return;
+            var root = document.getElementById('app') || document.body;
+            if (!root) return;
+            var safeDetail = String(detail || 'The application script did not finish loading.').slice(0, 280);
+            root.innerHTML = '';
+            var wrap = document.createElement('div');
+            wrap.style.cssText = 'position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;background:#090a0f;color:#e2e8f0;';
+            var card = document.createElement('div');
+            card.style.cssText = 'width:100%;max-width:420px;padding:22px;border-radius:14px;background:#12151f;border:1px solid rgba(148,163,184,0.22);display:flex;flex-direction:column;gap:12px;';
+            var title = document.createElement('div');
+            title.textContent = 'Unable to start Doks';
+            title.style.cssText = 'font-size:16px;font-weight:600;color:#f8fafc;';
+            var desc = document.createElement('div');
+            desc.textContent = safeDetail;
+            desc.style.cssText = 'font-size:12.5px;line-height:1.45;color:#fca5a5;background:rgba(239,68,68,0.1);border:1px solid rgba(248,113,113,0.25);padding:8px 10px;border-radius:8px;word-break:break-word;';
+            var row = document.createElement('div');
+            row.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;';
+            var retryBtn = document.createElement('button');
+            retryBtn.type = 'button';
+            retryBtn.textContent = 'Reload';
+            retryBtn.style.cssText = 'padding:9px 14px;border-radius:8px;border:none;background:#6366f1;color:#fff;font-size:13px;font-weight:600;cursor:pointer;';
+            retryBtn.onclick = function () { window.location.reload(); };
+            var resetBtn = document.createElement('button');
+            resetBtn.type = 'button';
+            resetBtn.textContent = 'Reset cache';
+            resetBtn.style.cssText = 'padding:9px 14px;border-radius:8px;border:1px solid rgba(148,163,184,0.28);background:rgba(255,255,255,0.06);color:#e2e8f0;font-size:13px;cursor:pointer;';
+            resetBtn.onclick = function () {
+              try { if (window.indexedDB) window.indexedDB.deleteDatabase('doks_client_cache'); } catch (e) {}
+              try { if (window.sessionStorage) window.sessionStorage.clear(); } catch (e) {}
+              window.location.reload();
+            };
+            row.appendChild(retryBtn);
+            row.appendChild(resetBtn);
+            card.appendChild(title);
+            card.appendChild(desc);
+            card.appendChild(row);
+            wrap.appendChild(card);
+            root.appendChild(wrap);
+          };
+          if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', renderErr, { once: true });
+          } else {
+            renderErr();
+          }
+        };
+
+        window.addEventListener('error', function (ev) {
+          if (!window.__DOKS_BOOTED__) {
+            var msg = (ev && (ev.message || (ev.error && ev.error.message))) || 'Script load error';
+            window.__DOKS_SHOW_BOOT_ERROR__(msg);
+          }
+        });
+        window.addEventListener('unhandledrejection', function (ev) {
+          if (!window.__DOKS_BOOTED__) {
+            var reason = ev && ev.reason;
+            var msg = (reason && (reason.message || String(reason))) || 'Startup error';
+            window.__DOKS_SHOW_BOOT_ERROR__(msg);
+          }
+        });
+        window.setTimeout(function () {
+          if (!window.__DOKS_BOOTED__) {
+            window.__DOKS_SHOW_BOOT_ERROR__('Startup timed out while loading browser scripts. Tap Reload to try again.');
+          }
+        }, 12000);
+      })();
+    </script>
   </head>
-  <body>
-    <div id="app"></div>
-    <script type="module" src="/src/main.tsx"></script>
+  <body style="margin:0;background:#090a0f;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
+    <div id="app">
+      <div id="doks-boot-loader" style="position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#090a0f;color:#94a3b8;font-size:14px;padding:24px;text-align:center;">
+        <div style="width:28px;height:28px;border:2px solid rgba(139,92,246,0.28);border-top-color:#8b5cf6;border-radius:50%;animation:doksSpin 0.8s linear infinite;"></div>
+        <div>Loading Doks...</div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx" onerror="window.__DOKS_SHOW_BOOT_ERROR__&&window.__DOKS_SHOW_BOOT_ERROR__('Failed to download application script bundle.')"></script>
   </body>
 </html>

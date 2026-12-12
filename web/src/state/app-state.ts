@@ -21,14 +21,16 @@ import {
   isLegacyDummyNote
 } from '@doks/shared';
 export { getScopedNoteDocName } from '@doks/shared';
-import { yjsClient, agentStatus, connectionState } from './yjs-client.js';
-export { yjsClient, agentStatus, connectionState } from './yjs-client.js';
+import { yjsClient, agentStatus, connectionState, statusError } from './yjs-client.js';
+export { yjsClient, agentStatus, connectionState, statusError } from './yjs-client.js';
 import { api } from '../api/client.js';
 import { NotesSearchIndex } from '../search/indexer.js';
 import { showToast } from '../ui/toast.js';
 import { t } from '../i18n/index.js';
 import { getMyAccount, getMyAccountId, getMyAccountName, getMyAccountColor, updateMyAccount, sanitizeContaminatedStorage } from './account-state.js';
 export { getMyAccount, getMyAccountId, getMyAccountName, getMyAccountColor, updateMyAccount } from './account-state.js';
+import { resolveSplitBoardTab } from '../utils/boardSelection.js';
+import { safeGetLocal, safeSetLocal, safeRemoveLocal } from '../utils/safeStorage.js';
 
 export const searchIndex = new NotesSearchIndex();
 
@@ -59,7 +61,7 @@ export const globalBoardClipboard: {
 
 // Two-Tier Workspace Scope
 const isCloudHost = typeof window !== 'undefined' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
-const savedScope = typeof localStorage !== 'undefined' ? (localStorage.getItem('doks_scope') as WorkspaceScope) : null;
+const savedScope = safeGetLocal('doks_scope') as WorkspaceScope | null;
 export const currentScope = signal<WorkspaceScope>(savedScope || (isCloudHost ? 'team' : 'solo'));
 
 export function isMobilePhoneDevice(): boolean {
@@ -123,9 +125,7 @@ export function toggleSidebar(): void {
 export function setScope(newScope: WorkspaceScope): void {
   if (currentScope.value === newScope) return;
   currentScope.value = newScope;
-  if (typeof localStorage !== 'undefined') {
-    localStorage.setItem('doks_scope', newScope);
-  }
+  safeSetLocal('doks_scope', newScope);
   searchIndex.removeAll();
   yjsClient.switchScope(newScope);
   syncIndexSignals();
@@ -147,8 +147,8 @@ export const theme = signal<'dark'>('dark');
 export function setTheme(_t?: 'dark'): void {
   theme.value = 'dark';
 }
-if (typeof localStorage !== 'undefined' && localStorage.getItem('doks_theme')) {
-  localStorage.removeItem('doks_theme');
+if (safeGetLocal('doks_theme')) {
+  safeRemoveLocal('doks_theme');
 }
 
 export const currentView = signal<ViewType>('notes');
@@ -178,7 +178,9 @@ export function setWorkspaceMode(mode: WorkspaceMode): void {
   } else if (mode === 'canvas') {
     isSplitView.value = false;
     currentView.value = 'board';
-    const activeBoard = boards.value.find((b) => !b.deleted);
+    const activeBoard =
+      allBoards.value.find((b) => b.id === selectedBoardId.value && !b.deleted) ||
+      boards.value.find((b) => !b.deleted);
     if (activeBoard && (!activeTabId.value || openTabs.value.find((t) => t.id === activeTabId.value)?.type !== 'board')) {
       openTab('board', activeBoard.id, activeBoard.title);
     }
@@ -193,11 +195,15 @@ export function setWorkspaceMode(mode: WorkspaceMode): void {
 }
 
 export function ensureSplitTabs(): void {
-  let boardTab = openTabs.value.find((t) => t.type === 'board');
-  let noteTab = openTabs.value.find((t) => t.type === 'note');
+  const deletedBoardIds = new Set(allTrashBoards.value.map((b) => b.id));
+  let boardTab = resolveSplitBoardTab(openTabs.value, selectedBoardId.value, deletedBoardIds);
+  let noteTab = openTabs.value.find((t) => t.type === 'note' && t.id === selectedNoteId.value) ||
+    openTabs.value.find((t) => t.type === 'note');
 
   if (!boardTab) {
-    const b = boards.value.find((x) => !x.deleted);
+    const b =
+      allBoards.value.find((x) => x.id === selectedBoardId.value && !x.deleted) ||
+      boards.value.find((x) => !x.deleted);
     if (b) {
       openTab('board', b.id, b.title);
       boardTab = openTabs.value.find((t) => t.id === b.id);
@@ -544,10 +550,20 @@ export function toggleSplitView(): void {
   }
 }
 
-export function createNote(title = t('sidebar.new_note'), folder: string | null = null): string {
-  const scope = currentScope.value;
-  const activeDoc = getActiveIndexDoc();
-  const activeMaps = getActiveMaps();
+export interface CreateNoteOptions {
+  scope?: WorkspaceScope;
+  shouldOpenTab?: boolean;
+  initialContent?: string;
+}
+
+export function createNote(
+  title = t('sidebar.new_note'),
+  folder: string | null = null,
+  options?: CreateNoteOptions
+): string {
+  const scope = options?.scope ?? currentScope.value;
+  const activeDoc = scope === 'solo' ? soloIndexDoc : teamIndexDoc;
+  const activeMaps = scope === 'solo' ? soloMaps : teamMaps;
   const id = crypto.randomUUID();
   const meta: NoteMeta = {
     id,
@@ -566,11 +582,14 @@ export function createNote(title = t('sidebar.new_note'), folder: string | null 
   // Pre-seed note doc
   const noteDoc = yjsClient.getOrCreateDoc(getScopedNoteDocName(scope, id));
   const text = noteDoc.getText('text');
-  if (text.length === 0) {
-    text.insert(0, `# ${title}\n\n`);
+  const seed = options?.initialContent !== undefined ? options.initialContent : `# ${title}\n\n`;
+  if (text.length === 0 && seed.length > 0) {
+    text.insert(0, seed);
   }
 
-  openTab('note', id, title);
+  if (options?.shouldOpenTab !== false) {
+    openTab('note', id, title);
+  }
   return id;
 }
 
@@ -907,9 +926,7 @@ export function permanentlyDeleteNote(id: string, scope?: WorkspaceScope): void 
 export function selectBoardWithScope(boardId: string, scope: WorkspaceScope, title?: string): void {
   if (currentScope.value !== scope) {
     currentScope.value = scope;
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem('doks_scope', scope);
-    }
+    safeSetLocal('doks_scope', scope);
     yjsClient.switchScope(scope);
     syncIndexSignals();
   }

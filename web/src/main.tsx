@@ -9,13 +9,24 @@ if (typeof document !== 'undefined' && isConstrainedMobileBrowser()) {
   document.documentElement.classList.add('doks-mobile-lite');
 }
 
-const root = document.getElementById('app');
+const root = typeof document !== 'undefined' ? document.getElementById('app') : null;
 if (root) {
-  render(
-    <ErrorBoundary section="root">
-      <App />
-    </ErrorBoundary>,
-    root
-  );
+  try {
+    root.innerHTML = '';
+    render(
+      <ErrorBoundary section="root">
+        <App />
+      </ErrorBoundary>,
+      root
+    );
+    if (typeof window !== 'undefined') {
+      (window as any).__DOKS_BOOTED__ = true;
+    }
+  } catch (err: any) {
+    console.error('[main] Failed to mount Doks:', err);
+    if (typeof window !== 'undefined' && typeof (window as any).__DOKS_SHOW_BOOT_ERROR__ === 'function') {
+      (window as any).__DOKS_SHOW_BOOT_ERROR__(err?.message || String(err));
+    }
+  }
 }
 

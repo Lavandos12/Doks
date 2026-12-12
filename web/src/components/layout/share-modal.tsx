@@ -5,6 +5,7 @@ import { selectedBoardId, allBoards, agentStatus } from '../../state/app-state.j
 import { Icon } from '../../ui/icons.js';
 import { showToast } from '../../ui/toast.js';
 import { generateQrMatrix, renderQrSvgPath } from '../../utils/qr-svg.js';
+import { safeCopyText } from '../../utils/safeStorage.js';
 
 interface ShareModalProps {
   isOpen: boolean;
@@ -53,7 +54,7 @@ export function ShareModal({ isOpen, onClose, initialTab = 'share' }: ShareModal
   const lanShareLink = `${lanBase}/b/${effectiveBoardId}`;
 
   const copyShareLink = () => {
-    navigator.clipboard.writeText(shareLink);
+    safeCopyText(shareLink);
     setCopied(true);
     showToast(t('lan.copied') || 'Copied', 'success');
     setTimeout(() => setCopied(false), 2000);

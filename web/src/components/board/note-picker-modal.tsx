@@ -33,7 +33,7 @@ export function NotePickerModal({ isOpen, onClose, onSelectNote }: NotePickerMod
 
   const handleCreate = () => {
     const titleToUse = newTitle.trim() || t('notes.default_title');
-    const newId = createNote(titleToUse);
+    const newId = createNote(titleToUse, null, { shouldOpenTab: false });
     onSelectNote(newId, titleToUse);
     onClose();
   };

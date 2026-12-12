@@ -10,6 +10,7 @@ import {
   extractMatrixFromCsv
 } from './office-extractor.js';
 import { extractTextFromPdfBuffer } from './pdf-extractor.js';
+import { decodeTextBuffer, isPlainTextFileName } from '@doks/shared';
 
 export interface AttachmentInfo {
   hash: string;
@@ -222,23 +223,9 @@ export class AttachmentManager {
       extractedText = extractTextFromRtf(buffer);
     } else if (lowerName.endsWith('.pdf')) {
       extractedText = extractTextFromPdfBuffer(buffer);
-    } else if (
-      lowerName.endsWith('.txt') ||
-      lowerName.endsWith('.md') ||
-      lowerName.endsWith('.json') ||
-      lowerName.endsWith('.xml') ||
-      lowerName.endsWith('.yaml') ||
-      lowerName.endsWith('.yml') ||
-      lowerName.endsWith('.js') ||
-      lowerName.endsWith('.ts') ||
-      lowerName.endsWith('.py') ||
-      lowerName.endsWith('.html') ||
-      lowerName.endsWith('.css') ||
-      lowerName.endsWith('.sh') ||
-      lowerName.endsWith('.bat')
-    ) {
+    } else if (isPlainTextFileName(candidateName, this.getMimeType(candidateName))) {
       try {
-        extractedText = buffer.toString('utf8');
+        extractedText = decodeTextBuffer(buffer);
       } catch {}
     }
 
@@ -330,7 +317,8 @@ export class AttachmentManager {
         fileName: foundName,
         size: stat.size,
         filePath: directBlob,
-        mimeType: this.getMimeType(foundName)
+        mimeType: this.getMimeType(foundName),
+        extractedText: this.getExtractedText(hashOrName)
       };
     }
 

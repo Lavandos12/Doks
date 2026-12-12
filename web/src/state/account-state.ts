@@ -5,6 +5,14 @@
  * Client identities are never usurped or overwritten by server daemon agent IDs.
  */
 
+import {
+  safeGetLocal,
+  safeSetLocal,
+  safeRemoveLocal,
+  safeGetSession,
+  safeSetSession
+} from '../utils/safeStorage.js';
+
 export interface SovereignAccount {
   id: string; // e.g. "usr_2d4e8c1a..."
   displayName: string;
@@ -51,7 +59,7 @@ function generateAccountSecret(): string {
 }
 
 function generateAccountId(): string {
-  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return 'usr_' + crypto.randomUUID();
   }
   return 'usr_' + generateRandomHex(16);
@@ -71,18 +79,15 @@ function getRandomColor(): string {
  * Purges contaminated storage if the client previously stored the server's daemon agent ID.
  */
 export function sanitizeContaminatedStorage(serverAgentId?: string): void {
-  if (typeof localStorage === 'undefined') return;
-
-  if (serverAgentId) {
-    const existingLegacy = localStorage.getItem(STORAGE_KEYS.LEGACY_MEMBER_ID);
-    if (existingLegacy && existingLegacy === serverAgentId) {
-      localStorage.removeItem(STORAGE_KEYS.LEGACY_MEMBER_ID);
-    }
-    const existingAccount = localStorage.getItem(STORAGE_KEYS.ACCOUNT_ID);
-    if (existingAccount && existingAccount === serverAgentId) {
-      localStorage.removeItem(STORAGE_KEYS.ACCOUNT_ID);
-      cachedAccount = null;
-    }
+  if (!serverAgentId) return;
+  const existingLegacy = safeGetLocal(STORAGE_KEYS.LEGACY_MEMBER_ID);
+  if (existingLegacy && existingLegacy === serverAgentId) {
+    safeRemoveLocal(STORAGE_KEYS.LEGACY_MEMBER_ID);
+  }
+  const existingAccount = safeGetLocal(STORAGE_KEYS.ACCOUNT_ID);
+  if (existingAccount && existingAccount === serverAgentId) {
+    safeRemoveLocal(STORAGE_KEYS.ACCOUNT_ID);
+    cachedAccount = null;
   }
 }
 
@@ -92,41 +97,27 @@ export function sanitizeContaminatedStorage(serverAgentId?: string): void {
 export function getMyAccount(): SovereignAccount {
   if (cachedAccount) return cachedAccount;
 
-  let accountId: string | null = null;
-  let secret: string | null = null;
-  let name: string | null = null;
-  let color: string | null = null;
+  let accountId: string | null = safeGetSession(STORAGE_KEYS.SESSION_ACCOUNT_ID);
 
-  // 1. Session storage override (useful for multi-tab testing on the same PC)
-  if (typeof sessionStorage !== 'undefined') {
-    accountId = sessionStorage.getItem(STORAGE_KEYS.SESSION_ACCOUNT_ID);
+  if (!accountId) {
+    accountId = safeGetLocal(STORAGE_KEYS.ACCOUNT_ID);
+  }
+  if (!accountId) {
+    const legacyId = safeGetLocal(STORAGE_KEYS.LEGACY_MEMBER_ID);
+    if (legacyId && legacyId.startsWith('usr_')) {
+      accountId = legacyId;
+    }
   }
 
-  // 2. Persistent local storage
-  if (typeof localStorage !== 'undefined') {
-    if (!accountId) {
-      accountId = localStorage.getItem(STORAGE_KEYS.ACCOUNT_ID);
-    }
-    // Backward compatibility check: if doks_account_id is missing but doks_member_id exists,
-    // ensure it's not a server agentId before adopting
-    if (!accountId) {
-      const legacyId = localStorage.getItem(STORAGE_KEYS.LEGACY_MEMBER_ID);
-      if (legacyId && legacyId.startsWith('usr_')) {
-        accountId = legacyId;
-      }
-    }
+  let secret: string | null = safeGetLocal(STORAGE_KEYS.ACCOUNT_SECRET);
+  let name: string | null =
+    safeGetLocal(STORAGE_KEYS.ACCOUNT_NAME) ||
+    safeGetLocal(STORAGE_KEYS.LEGACY_DISPLAY_NAME) ||
+    safeGetLocal(STORAGE_KEYS.LEGACY_MEMBER_NAME);
+  let color: string | null =
+    safeGetLocal(STORAGE_KEYS.ACCOUNT_COLOR) ||
+    safeGetLocal(STORAGE_KEYS.LEGACY_COLOR);
 
-    secret = localStorage.getItem(STORAGE_KEYS.ACCOUNT_SECRET);
-    name =
-      localStorage.getItem(STORAGE_KEYS.ACCOUNT_NAME) ||
-      localStorage.getItem(STORAGE_KEYS.LEGACY_DISPLAY_NAME) ||
-      localStorage.getItem(STORAGE_KEYS.LEGACY_MEMBER_NAME);
-    color =
-      localStorage.getItem(STORAGE_KEYS.ACCOUNT_COLOR) ||
-      localStorage.getItem(STORAGE_KEYS.LEGACY_COLOR);
-  }
-
-  // 3. Generate fresh sovereign identity if missing
   if (!accountId) {
     accountId = generateAccountId();
   }
@@ -140,26 +131,15 @@ export function getMyAccount(): SovereignAccount {
     color = getRandomColor();
   }
 
-  // 4. Persist to storage
-  if (typeof localStorage !== 'undefined') {
-    try {
-      localStorage.setItem(STORAGE_KEYS.ACCOUNT_ID, accountId);
-      localStorage.setItem(STORAGE_KEYS.ACCOUNT_SECRET, secret);
-      localStorage.setItem(STORAGE_KEYS.ACCOUNT_NAME, name);
-      localStorage.setItem(STORAGE_KEYS.ACCOUNT_COLOR, color);
-      // Sync legacy keys for backward compatibility
-      localStorage.setItem(STORAGE_KEYS.LEGACY_MEMBER_ID, accountId);
-      localStorage.setItem(STORAGE_KEYS.LEGACY_MEMBER_NAME, name);
-      localStorage.setItem(STORAGE_KEYS.LEGACY_DISPLAY_NAME, name);
-      localStorage.setItem(STORAGE_KEYS.LEGACY_COLOR, color);
-    } catch {}
-  }
-
-  if (typeof sessionStorage !== 'undefined') {
-    try {
-      sessionStorage.setItem(STORAGE_KEYS.SESSION_ACCOUNT_ID, accountId);
-    } catch {}
-  }
+  safeSetLocal(STORAGE_KEYS.ACCOUNT_ID, accountId);
+  safeSetLocal(STORAGE_KEYS.ACCOUNT_SECRET, secret);
+  safeSetLocal(STORAGE_KEYS.ACCOUNT_NAME, name);
+  safeSetLocal(STORAGE_KEYS.ACCOUNT_COLOR, color);
+  safeSetLocal(STORAGE_KEYS.LEGACY_MEMBER_ID, accountId);
+  safeSetLocal(STORAGE_KEYS.LEGACY_MEMBER_NAME, name);
+  safeSetLocal(STORAGE_KEYS.LEGACY_DISPLAY_NAME, name);
+  safeSetLocal(STORAGE_KEYS.LEGACY_COLOR, color);
+  safeSetSession(STORAGE_KEYS.SESSION_ACCOUNT_ID, accountId);
 
   cachedAccount = {
     id: accountId,
@@ -191,15 +171,11 @@ export function updateMyAccount(displayName: string, avatarColor: string): Sover
   const trimmedName = displayName.trim() || generateDefaultName(current.id);
   const validColor = avatarColor || current.avatarColor;
 
-  if (typeof localStorage !== 'undefined') {
-    try {
-      localStorage.setItem(STORAGE_KEYS.ACCOUNT_NAME, trimmedName);
-      localStorage.setItem(STORAGE_KEYS.ACCOUNT_COLOR, validColor);
-      localStorage.setItem(STORAGE_KEYS.LEGACY_DISPLAY_NAME, trimmedName);
-      localStorage.setItem(STORAGE_KEYS.LEGACY_MEMBER_NAME, trimmedName);
-      localStorage.setItem(STORAGE_KEYS.LEGACY_COLOR, validColor);
-    } catch {}
-  }
+  safeSetLocal(STORAGE_KEYS.ACCOUNT_NAME, trimmedName);
+  safeSetLocal(STORAGE_KEYS.ACCOUNT_COLOR, validColor);
+  safeSetLocal(STORAGE_KEYS.LEGACY_DISPLAY_NAME, trimmedName);
+  safeSetLocal(STORAGE_KEYS.LEGACY_MEMBER_NAME, trimmedName);
+  safeSetLocal(STORAGE_KEYS.LEGACY_COLOR, validColor);
 
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new Event('doks_profile_updated'));

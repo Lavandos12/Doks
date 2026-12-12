@@ -17,11 +17,13 @@ import {
 import { api, type AgentStatusResponse } from '../api/client.js';
 import { loadDocFromIndexedDb, saveDocToIndexedDb } from './indexeddb-cache.js';
 import { isConstrainedMobileBrowser } from '../utils/mobileMemory.js';
+import { safeGetLocal } from '../utils/safeStorage.js';
 
 export type AgentStatusInfo = AgentStatusResponse;
 
 export const connectionState = signal<'connected' | 'connecting' | 'disconnected'>('connecting');
 export const agentStatus = signal<AgentStatusInfo | null>(null);
+export const statusError = signal<string | null>(null);
 
 export class YjsClient {
   private socket?: WebSocket;
@@ -34,27 +36,66 @@ export class YjsClient {
   private pingInterval?: number;
   private currentScope: WorkspaceScope = 'team';
   private authBlocked = false;
+  private fetchStatusNow?: () => Promise<void>;
 
   constructor() {
-    if (typeof localStorage !== 'undefined') {
-      const saved = localStorage.getItem('doks_scope') as WorkspaceScope;
-      if (saved === 'solo' || saved === 'team') {
-        this.currentScope = saved;
-      }
+    const saved = safeGetLocal('doks_scope') as WorkspaceScope | null;
+    if (saved === 'solo' || saved === 'team') {
+      this.currentScope = saved;
     }
     this.initSocket();
     this.startStatusPolling();
+    this.attachResumeListeners();
+  }
+
+  private attachResumeListeners(): void {
+    if (typeof window === 'undefined') return;
+    const handleResume = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (this.fetchStatusNow) {
+        void this.fetchStatusNow();
+      }
+      if (!this.authBlocked && (!this.socket || this.socket.readyState !== WebSocket.OPEN)) {
+        this.reconnect();
+      }
+    };
+    window.addEventListener('online', handleResume);
+    window.addEventListener('pageshow', (ev: any) => {
+      if (ev?.persisted || !this.isConnected) {
+        handleResume();
+      }
+    });
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          handleResume();
+        }
+      });
+    }
   }
 
   private lastStatusJson = '';
 
   private startStatusPolling(): void {
     if (typeof window === 'undefined') return;
-    const pollIntervalMs = isConstrainedMobileBrowser() ? 12000 : 4000;
+    const steadyPollMs = isConstrainedMobileBrowser() ? 12000 : 4000;
+    const scheduleNext = (delayMs: number) => {
+      if (this.statusPollTimer) {
+        window.clearTimeout(this.statusPollTimer);
+      }
+      this.statusPollTimer = window.setTimeout(() => {
+        void fetchStatus();
+      }, delayMs);
+    };
+
     const fetchStatus = async () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden' && agentStatus.value !== null) {
+        scheduleNext(steadyPollMs);
+        return;
+      }
       try {
         const data = await api.getStatus();
+        statusError.value = null;
         const wasBlocked = this.authBlocked;
         this.authBlocked = Boolean(data.passwordRequired && !data.authenticated);
         const serialized = JSON.stringify(data);
@@ -65,10 +106,29 @@ export class YjsClient {
         if (wasBlocked && !this.authBlocked && !this.isConnected) {
           this.reconnect();
         }
-      } catch {}
+        scheduleNext(steadyPollMs);
+      } catch (err: any) {
+        if (agentStatus.value === null) {
+          statusError.value = err?.message || 'Unable to connect to Doks server';
+          scheduleNext(2500);
+        } else {
+          scheduleNext(steadyPollMs);
+        }
+      }
     };
-    fetchStatus();
-    this.statusPollTimer = window.setInterval(fetchStatus, pollIntervalMs);
+
+    this.fetchStatusNow = fetchStatus;
+    void fetchStatus();
+  }
+
+  public retryStatusBootstrap(): void {
+    statusError.value = null;
+    if (this.fetchStatusNow) {
+      void this.fetchStatusNow();
+    }
+    if (!this.isConnected) {
+      this.reconnect();
+    }
   }
 
   public notifyAuthenticated(token?: string): void {
@@ -76,6 +136,7 @@ export class YjsClient {
       api.setSessionToken(token);
     }
     this.authBlocked = false;
+    statusError.value = null;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
@@ -191,13 +252,54 @@ export class YjsClient {
     }, 1500);
   }
 
+  private wiredDocs = new WeakSet<Y.Doc>();
+
+  private attachDocPersistenceAndSync(docName: string, doc: Y.Doc): void {
+    if (this.wiredDocs.has(doc)) return;
+    this.wiredDocs.add(doc);
+    this.activeSubscriptions.add(docName);
+
+    const isMobile = isConstrainedMobileBrowser();
+    const isCloudHost =
+      typeof window !== 'undefined' &&
+      window.location.hostname !== 'localhost' &&
+      window.location.hostname !== '127.0.0.1';
+
+    // On constrained mobile browsers accessing a live cloud board, skip pre-hydrating
+    // stale IndexedDB board blobs so we never flash outdated state or double memory
+    // before the live WebSocket sync arrives.
+    const skipMobileCloudBoardCache = isMobile && isCloudHost && docName.includes(':board:');
+    if (!skipMobileCloudBoardCache) {
+      loadDocFromIndexedDb(docName, doc);
+    }
+
+    // Save on updates with debounce (longer on mobile to avoid post-sync RAM spikes)
+    let saveTimeout: any = null;
+    const saveDelayMs = isMobile ? 3500 : 500;
+    doc.on('update', (update: Uint8Array, origin: any) => {
+      if (origin !== 'indexeddb' && !skipMobileCloudBoardCache) {
+        clearTimeout(saveTimeout);
+        saveTimeout = setTimeout(() => {
+          const viewer = Boolean(agentStatus.value?.viewerMode || isMobile);
+          saveDocToIndexedDb(docName, doc, { isViewer: viewer && origin === 'agent' });
+        }, saveDelayMs);
+      }
+      if (origin !== 'agent') {
+        const encoder = encoding.createEncoder();
+        syncProtocol.writeUpdate(encoder, update);
+        this.sendSync(docName, encoding.toUint8Array(encoder));
+      }
+    });
+  }
+
   public registerDoc(docName: string, doc: Y.Doc): void {
     if (!this.docs.has(docName)) {
       this.docs.set(docName, doc);
     }
+    this.attachDocPersistenceAndSync(docName, doc);
   }
 
-    public getDoc(docName: string): Y.Doc | undefined {
+  public getDoc(docName: string): Y.Doc | undefined {
     return this.docs.get(docName);
   }
 
@@ -206,40 +308,7 @@ export class YjsClient {
     if (!doc) {
       doc = new Y.Doc();
       this.docs.set(docName, doc);
-      this.activeSubscriptions.add(docName);
-
-      const isMobile = isConstrainedMobileBrowser();
-      const isCloudHost =
-        typeof window !== 'undefined' &&
-        window.location.hostname !== 'localhost' &&
-        window.location.hostname !== '127.0.0.1';
-
-      // On constrained mobile browsers accessing a live cloud board, skip pre-hydrating
-      // stale IndexedDB board blobs so we never flash outdated state or double memory
-      // before the live WebSocket sync arrives.
-      const skipMobileCloudBoardCache = isMobile && isCloudHost && docName.includes(':board:');
-      if (!skipMobileCloudBoardCache) {
-        loadDocFromIndexedDb(docName, doc);
-      }
-
-      // Save on updates with debounce (longer on mobile to avoid post-sync RAM spikes)
-      let saveTimeout: any = null;
-      const saveDelayMs = isMobile ? 3500 : 500;
-      doc.on('update', (update: Uint8Array, origin: any) => {
-        if (origin !== 'indexeddb' && !skipMobileCloudBoardCache) {
-          clearTimeout(saveTimeout);
-          saveTimeout = setTimeout(() => {
-            const viewer = Boolean(agentStatus.value?.viewerMode || isMobile);
-            saveDocToIndexedDb(docName, doc!, { isViewer: viewer && origin === 'agent' });
-          }, saveDelayMs);
-        }
-        if (origin !== 'agent') {
-          const encoder = encoding.createEncoder();
-          syncProtocol.writeUpdate(encoder, update);
-          this.sendSync(docName, encoding.toUint8Array(encoder));
-        }
-      });
-
+      this.attachDocPersistenceAndSync(docName, doc);
       this.subscribeDoc(docName);
     }
     return doc;

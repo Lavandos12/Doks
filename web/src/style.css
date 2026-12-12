@@ -53,11 +53,18 @@
 body, html {
   width: 100%;
   height: 100%;
+  height: -webkit-fill-available;
   font-family: var(--font-family);
   background-color: var(--bg-primary);
   color: var(--text-primary);
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
 }
 
 /* Global Form Controls & Buttons Dark Reset */
@@ -148,8 +155,12 @@ input:focus, select:focus, textarea:focus {
 /* App Main Layout */
 .app-layout {
   display: flex;
+  width: 100%;
   width: 100vw;
+  height: 100%;
   height: 100vh;
+  height: -webkit-fill-available;
+  height: 100dvh;
   overflow: hidden;
   background-color: var(--bg-primary);
 }
@@ -6176,8 +6187,12 @@ button.doks-color-dot.active {
 }
 
 .view-board-canvas .main-viewport {
+  width: 100% !important;
   width: 100vw !important;
+  height: 100% !important;
   height: 100vh !important;
+  height: -webkit-fill-available !important;
+  height: 100dvh !important;
   margin: 0 !important;
   padding: 0 !important;
   overflow: hidden !important;
@@ -6187,8 +6202,8 @@ button.doks-color-dot.active {
 
 .view-board-canvas .single-view-container,
 .view-board-canvas .board-container {
-  width: 100vw !important;
-  height: 100vh !important;
+  width: 100% !important;
+  height: 100% !important;
   margin: 0 !important;
   padding: 0 !important;
   position: absolute !important;
@@ -9236,6 +9251,35 @@ html, body, #app, .app-layout {
 
 .doks-error-btn.subtle {
   color: #94a3b8;
+}
+
+.doks-auth-loading {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  color: #94a3b8;
+  font-size: 13.5px;
+  box-sizing: border-box;
+}
+
+.doks-auth-spinner {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2px solid rgba(139, 92, 246, 0.28);
+  border-top-color: #8b5cf6;
+  animation: doksAuthSpin 0.8s linear infinite;
+}
+
+@keyframes doksAuthSpin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 /* Lightweight mobile LOD card & deferred PDF placeholders */

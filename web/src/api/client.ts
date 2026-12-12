@@ -9,6 +9,14 @@ import type {
   AiExportResult
 } from '@doks/shared';
 
+import {
+  safeGetDocumentCookie,
+  safeGetLocal,
+  safeGetSession,
+  safeHeaderValue,
+  safeSetSession
+} from '../utils/safeStorage.js';
+
 export interface AgentStatusResponse {
   agentId: string;
   memberName: string;
@@ -43,6 +51,27 @@ export interface AgentStatusResponse {
 
 export type StatusResponse = AgentStatusResponse;
 
+async function fetchWithOptionalTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  if (typeof AbortController === 'undefined' || init.signal || timeoutMs <= 0) {
+    return fetch(url, init);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    try {
+      controller.abort();
+    } catch {}
+  }, timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 class ApiClient {
   private sessionToken: string = '';
   private bridgeToken: string = '';
@@ -54,26 +83,32 @@ class ApiClient {
   }
 
   private extractCookieToken(): void {
-    if (typeof document === 'undefined') return;
-    const match = document.cookie.match(/(?:^|;\s*)doks_session=([^;]+)/);
-    if (match && match[1]) {
-      this.sessionToken = decodeURIComponent(match[1]);
-    }
-    const peerMatch = document.cookie.match(/(?:^|;\s*)doks_peer=([^;]+)/);
-    if (peerMatch && peerMatch[1] && !this.sessionToken) {
-      this.sessionToken = decodeURIComponent(peerMatch[1]);
-    }
-    const bridgeMatch = document.cookie.match(/(?:^|;\s*)doks_bridge=([^;]+)/);
-    if (bridgeMatch && bridgeMatch[1] && !this.bridgeToken) {
-      this.bridgeToken = decodeURIComponent(bridgeMatch[1]);
+    const cookieStr = safeGetDocumentCookie();
+    if (cookieStr) {
+      const match = cookieStr.match(/(?:^|;\s*)doks_session=([^;]+)/);
+      if (match && match[1]) {
+        try { this.sessionToken = decodeURIComponent(match[1]); } catch { this.sessionToken = match[1]; }
+      }
+      const peerMatch = cookieStr.match(/(?:^|;\s*)doks_peer=([^;]+)/);
+      if (peerMatch && peerMatch[1] && !this.sessionToken) {
+        try { this.sessionToken = decodeURIComponent(peerMatch[1]); } catch { this.sessionToken = peerMatch[1]; }
+      }
+      const bridgeMatch = cookieStr.match(/(?:^|;\s*)doks_bridge=([^;]+)/);
+      if (bridgeMatch && bridgeMatch[1] && !this.bridgeToken) {
+        try { this.bridgeToken = decodeURIComponent(bridgeMatch[1]); } catch { this.bridgeToken = bridgeMatch[1]; }
+      }
     }
 
     if (typeof window !== 'undefined') {
-      const sp = new URLSearchParams(window.location.search);
-      const bt = sp.get('b') || sp.get('bridge') || sessionStorage.getItem('doks_bridge_token') || '';
-      if (bt) {
-        this.bridgeToken = bt;
-        try { sessionStorage.setItem('doks_bridge_token', bt); } catch {}
+      try {
+        const sp = new URLSearchParams(window.location.search);
+        const bt = sp.get('b') || sp.get('bridge') || safeGetSession('doks_bridge_token') || '';
+        if (bt) {
+          this.bridgeToken = bt;
+          safeSetSession('doks_bridge_token', bt);
+        }
+      } catch {
+        // Ignore malformed URL query or storage SecurityError on iOS WKWebView
       }
     }
   }
@@ -85,20 +120,20 @@ class ApiClient {
     this.tokenPromise = (async () => {
       try {
         this.extractCookieToken();
-        if (!this.sessionToken && typeof window !== 'undefined') {
-          // Fetch root to obtain doks_session or doks_peer cookie
-          await fetch('/', { credentials: 'include' }).catch(() => {});
-          this.extractCookieToken();
-        }
 
         const headers: Record<string, string> = {};
         if (this.sessionToken) headers['X-Doks-Token'] = this.sessionToken;
         if (this.bridgeToken) headers['X-Doks-Bridge'] = this.bridgeToken;
 
-        const res = await fetch('/api/status', {
-          credentials: 'include',
-          headers
-        });
+        const res = await fetchWithOptionalTimeout(
+          '/api/status',
+          {
+            credentials: 'include',
+            cache: 'no-store',
+            headers
+          },
+          10000
+        );
 
         if (res.ok) {
           const data: AgentStatusResponse = await res.json();
@@ -141,36 +176,40 @@ class ApiClient {
     await this.ensureAuthenticated();
 
     const headers = new Headers(init.headers || {});
-    if (this.sessionToken && !headers.has('X-Doks-Token')) {
-      headers.set('X-Doks-Token', this.sessionToken);
-    }
-    if (this.bridgeToken && !headers.has('X-Doks-Bridge')) {
-      headers.set('X-Doks-Bridge', this.bridgeToken);
-    }
-    if (typeof localStorage !== 'undefined' || typeof sessionStorage !== 'undefined') {
-      const accId =
-        (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('doks_session_account_id') : null) ||
-        (typeof localStorage !== 'undefined' ? localStorage.getItem('doks_account_id') : null) ||
-        (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('doks_session_member_id') : null) ||
-        (typeof localStorage !== 'undefined' ? localStorage.getItem('doks_member_id') : '');
-      const accName =
-        (typeof localStorage !== 'undefined' ? localStorage.getItem('doks_account_name') : null) ||
-        (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('doks_display_name') : null) ||
-        (typeof localStorage !== 'undefined' ? localStorage.getItem('doks_display_name') : '') ||
-        (typeof localStorage !== 'undefined' ? localStorage.getItem('doks_member_name') : '');
-      const accSecret = typeof localStorage !== 'undefined' ? localStorage.getItem('doks_account_secret') : '';
+    const safeSetHeader = (name: string, rawVal: string | null | undefined) => {
+      if (!rawVal || headers.has(name)) return;
+      const safe = safeHeaderValue(rawVal);
+      if (!safe) return;
+      try {
+        headers.set(name, safe);
+      } catch {
+        // Never allow invalid header characters to break fetch on iOS WebKit
+      }
+    };
 
-      if (accId) {
-        if (!headers.has('X-Doks-Account-Id')) headers.set('X-Doks-Account-Id', accId);
-        if (!headers.has('X-Doks-Member-Id')) headers.set('X-Doks-Member-Id', accId);
-      }
-      if (accName && !headers.has('X-Doks-Member-Name')) {
-        headers.set('X-Doks-Member-Name', accName);
-      }
-      if (accSecret && !headers.has('X-Doks-Account-Secret')) {
-        headers.set('X-Doks-Account-Secret', accSecret);
-      }
+    safeSetHeader('X-Doks-Token', this.sessionToken);
+    safeSetHeader('X-Doks-Bridge', this.bridgeToken);
+
+    const accId =
+      safeGetSession('doks_session_account_id') ||
+      safeGetLocal('doks_account_id') ||
+      safeGetSession('doks_session_member_id') ||
+      safeGetLocal('doks_member_id') ||
+      '';
+    const accName =
+      safeGetLocal('doks_account_name') ||
+      safeGetSession('doks_display_name') ||
+      safeGetLocal('doks_display_name') ||
+      safeGetLocal('doks_member_name') ||
+      '';
+    const accSecret = safeGetLocal('doks_account_secret') || '';
+
+    if (accId) {
+      safeSetHeader('X-Doks-Account-Id', accId);
+      safeSetHeader('X-Doks-Member-Id', accId);
     }
+    safeSetHeader('X-Doks-Member-Name', accName);
+    safeSetHeader('X-Doks-Account-Secret', accSecret);
 
     const response = await fetch(url, {
       ...init,
@@ -194,9 +233,23 @@ class ApiClient {
   // --- API Methods ---
 
   public async getStatus(): Promise<AgentStatusResponse> {
-    const res = await this.fetch('/api/status');
-    if (!res.ok) throw new Error(`Status request failed: ${res.statusText}`);
-    const data = await res.json();
+    const headers: Record<string, string> = {};
+    const tok = this.getSessionToken();
+    const bt = this.getBridgeToken();
+    if (tok) headers['X-Doks-Token'] = tok;
+    if (bt) headers['X-Doks-Bridge'] = bt;
+    const res = await fetchWithOptionalTimeout(
+      '/api/status',
+      {
+        credentials: 'include',
+        cache: 'no-store',
+        headers
+      },
+      10000
+    );
+    if (!res.ok) throw new Error(`Status request failed (${res.status} ${res.statusText || 'Error'})`);
+    const data: AgentStatusResponse = await res.json();
+    this.lastStatus = data;
     if (data.token) this.sessionToken = data.token;
     return data;
   }

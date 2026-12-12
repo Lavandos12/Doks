@@ -9,28 +9,55 @@ let sharedDbPromise: Promise<IDBDatabase> | null = null;
 function openDatabase(): Promise<IDBDatabase> {
   if (sharedDbPromise) return sharedDbPromise;
   sharedDbPromise = new Promise((resolve, reject) => {
-    if (typeof window === 'undefined' || !window.indexedDB) {
+    let settled = false;
+    const finishError = (err: unknown) => {
+      if (settled) return;
+      settled = true;
       sharedDbPromise = null;
-      return reject(new Error('IndexedDB not supported in this environment'));
-    }
-    const req = window.indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME);
+      reject(err instanceof Error ? err : new Error(String(err || 'IndexedDB error')));
+    };
+
+    try {
+      if (typeof window === 'undefined' || !window.indexedDB) {
+        return finishError(new Error('IndexedDB not supported in this environment'));
       }
-    };
-    req.onsuccess = () => {
-      const db = req.result;
-      db.onclose = () => {
-        sharedDbPromise = null;
+      const timeout = window.setTimeout(() => {
+        finishError(new Error('IndexedDB open timed out'));
+      }, 3000);
+
+      const req = window.indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        try {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(STORE_NAME)) {
+            db.createObjectStore(STORE_NAME);
+          }
+        } catch {}
       };
-      resolve(db);
-    };
-    req.onerror = () => {
-      sharedDbPromise = null;
-      reject(req.error);
-    };
+      req.onsuccess = () => {
+        window.clearTimeout(timeout);
+        if (settled) {
+          try { req.result.close(); } catch {}
+          return;
+        }
+        settled = true;
+        const db = req.result;
+        db.onclose = () => {
+          sharedDbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        window.clearTimeout(timeout);
+        finishError(req.error || new Error('IndexedDB open failed'));
+      };
+      req.onblocked = () => {
+        window.clearTimeout(timeout);
+        finishError(new Error('IndexedDB open blocked'));
+      };
+    } catch (err) {
+      finishError(err);
+    }
   });
   return sharedDbPromise;
 }

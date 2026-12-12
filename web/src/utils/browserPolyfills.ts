@@ -9,8 +9,41 @@ export interface PolyfillTarget {
   Map?: typeof Map;
   WeakMap?: typeof WeakMap;
   Uint8Array?: typeof Uint8Array;
+  Object?: typeof Object;
+  Array?: typeof Array;
+  String?: typeof String;
+  crypto?: Crypto;
+  structuredClone?: typeof structuredClone;
   atob?: typeof atob;
   btoa?: typeof btoa;
+}
+
+function generateFallbackUuid(cryptoObj?: Crypto): string {
+  const bytes = new Uint8Array(16);
+  if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
+    cryptoObj.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  let hex = '';
+  for (let i = 0; i < 16; i++) {
+    hex += (bytes[i] < 16 ? '0' : '') + bytes[i].toString(16);
+  }
+  return (
+    hex.slice(0, 8) +
+    '-' +
+    hex.slice(8, 12) +
+    '-' +
+    hex.slice(12, 16) +
+    '-' +
+    hex.slice(16, 20) +
+    '-' +
+    hex.slice(20)
+  );
 }
 
 function decodeBase64ToBytes(base64: string, atobFn?: typeof atob): Uint8Array {
@@ -57,10 +90,98 @@ function encodeBytesToBase64(bytes: Uint8Array, btoaFn?: typeof btoa): string {
 }
 
 /**
- * Installs missing ES2024/ES2026 built-ins on the given global target without
+ * Installs missing ES2021–ES2026 & iOS WebKit built-ins on the given global target without
  * overwriting native implementations.
  */
 export function installBrowserPolyfills(target: PolyfillTarget = globalThis as unknown as PolyfillTarget): void {
+  const ObjectCtor = (target.Object || Object) as any;
+  if (ObjectCtor && typeof ObjectCtor.hasOwn !== 'function') {
+    Object.defineProperty(ObjectCtor, 'hasOwn', {
+      configurable: true,
+      writable: true,
+      value: function hasOwn(obj: unknown, prop: PropertyKey): boolean {
+        return Object.prototype.hasOwnProperty.call(Object(obj), prop);
+      }
+    });
+  }
+
+  const ArrayCtor = (target.Array || Array) as any;
+  if (ArrayCtor?.prototype && typeof ArrayCtor.prototype.at !== 'function') {
+    Object.defineProperty(ArrayCtor.prototype, 'at', {
+      configurable: true,
+      writable: true,
+      value: function at<T>(this: T[], index: number): T | undefined {
+        const len = this.length;
+        const rel = Math.trunc(index) || 0;
+        const k = rel >= 0 ? rel : len + rel;
+        if (k < 0 || k >= len) return undefined;
+        return this[k];
+      }
+    });
+  }
+
+  const StringCtor = (target.String || String) as any;
+  if (StringCtor?.prototype && typeof StringCtor.prototype.replaceAll !== 'function') {
+    Object.defineProperty(StringCtor.prototype, 'replaceAll', {
+      configurable: true,
+      writable: true,
+      value: function replaceAll(this: string, search: string | RegExp, replacement: string): string {
+        if (search instanceof RegExp) {
+          if (!search.global) {
+            throw new TypeError('String.prototype.replaceAll called with a non-global RegExp');
+          }
+          return this.replace(search, replacement);
+        }
+        return this.split(String(search)).join(String(replacement));
+      }
+    });
+  }
+
+  const cryptoObj = target.crypto as any;
+  if (cryptoObj && typeof cryptoObj.randomUUID !== 'function') {
+    try {
+      Object.defineProperty(cryptoObj, 'randomUUID', {
+        configurable: true,
+        writable: true,
+        value: function randomUUID(): string {
+          return generateFallbackUuid(cryptoObj);
+        }
+      });
+    } catch {
+      try {
+        cryptoObj.randomUUID = () => generateFallbackUuid(cryptoObj);
+      } catch {
+        // Read-only crypto host object
+      }
+    }
+  } else if (!cryptoObj) {
+    try {
+      (target as any).crypto = {
+        randomUUID: () => generateFallbackUuid()
+      };
+    } catch {
+      // Ignore non-extensible global target
+    }
+  }
+
+  if (typeof (target as any).structuredClone !== 'function') {
+    try {
+      Object.defineProperty(target, 'structuredClone', {
+        configurable: true,
+        writable: true,
+        value: function structuredCloneFallback<T>(value: T): T {
+          if (value === null || typeof value !== 'object') return value;
+          if (value instanceof Uint8Array) return new Uint8Array(value) as unknown as T;
+          if (value instanceof ArrayBuffer) return value.slice(0) as unknown as T;
+          if (value instanceof Date) return new Date(value.getTime()) as unknown as T;
+          return JSON.parse(JSON.stringify(value));
+        }
+      });
+    } catch {
+      // Ignore read-only global target
+    }
+  }
+
   const PromiseCtor = target.Promise as any;
   if (PromiseCtor && typeof PromiseCtor.withResolvers !== 'function') {
     Object.defineProperty(PromiseCtor, 'withResolvers', {
