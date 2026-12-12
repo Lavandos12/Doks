@@ -104,8 +104,12 @@ import {
   resolvePdfSourceUrl
 } from '../../utils/documentViewer.js';
 import {
+  getMobileSafeTextRendering,
   isConstrainedMobileBrowser,
-  shouldInlineFileDataUrl
+  shouldInlineFileDataUrl,
+  shouldMountHeavyPdfOnMobile,
+  shouldMountImageOnMobile,
+  shouldUseSimplifiedMobileCard
 } from '../../utils/mobileMemory.js';
 import { useCanvasDropZone } from '../../hooks/useCanvasDropZone.js';
 import { seedDefaultBoard } from './board-seed.js';
@@ -844,9 +848,14 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
 
   // Per-PDF viewer mode (default: crisp PDF.js canvas pages; optional fallback to native browser iframe)
   const [pdfNativeModeMap, setPdfNativeModeMap] = useState<Record<string, boolean>>({});
+  // Mobile deferred PDF opt-in map (allows tapping a zoomed-out PDF card on iOS to mount PDF.js on demand)
+  const [mobileLoadedPdfs, setMobileLoadedPdfs] = useState<Record<string, boolean>>({});
   // Track attachment hashes whose /content fetch already completed with empty text so UI never spins forever
   const fetchedContentHashesRef = useRef<Set<string>>(new Set());
   const [settledEmptyHashes, setSettledEmptyHashes] = useState<Record<string, boolean>>({});
+  // Coalesce 120Hz ProMotion iOS touchmove pan/pinch updates to 1 commit per animation frame
+  const touchRafIdRef = useRef<number | null>(null);
+  const pendingTouchViewportRef = useRef<ViewportCoord | null>(null);
 
   // Quick connect drop menu on empty canvas
   const [quickConnect, setQuickConnect] = useState<QuickConnectState | null>(null);
@@ -1197,11 +1206,64 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     []
   );
 
+  const scheduleTouchViewportUpdate = useCallback(
+    (target: Partial<ViewportCoord>) => {
+      const curTarget = targetViewportRef.current;
+      const validX = target.x !== undefined && Number.isFinite(target.x) ? target.x : curTarget.x;
+      const validY = target.y !== undefined && Number.isFinite(target.y) ? target.y : curTarget.y;
+      const validZoom = target.zoom !== undefined && Number.isFinite(target.zoom)
+        ? Math.min(Math.max(target.zoom, 0.01), 4.0)
+        : curTarget.zoom;
+
+      const nextTarget: ViewportCoord = { x: validX, y: validY, zoom: validZoom };
+      targetViewportRef.current = nextTarget;
+      pendingTouchViewportRef.current = nextTarget;
+
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      if (viewportAnimatingRef.current) {
+        viewportAnimatingRef.current = false;
+        setIsViewportAnimating(false);
+      }
+
+      if (touchRafIdRef.current === null) {
+        touchRafIdRef.current = requestAnimationFrame(() => {
+          touchRafIdRef.current = null;
+          const pending = pendingTouchViewportRef.current;
+          if (!pending) return;
+          pendingTouchViewportRef.current = null;
+          viewportRef.current = pending;
+          setViewport(pending);
+        });
+      }
+    },
+    []
+  );
+
+  const flushPendingTouchViewport = useCallback(() => {
+    if (touchRafIdRef.current !== null) {
+      cancelAnimationFrame(touchRafIdRef.current);
+      touchRafIdRef.current = null;
+    }
+    const pending = pendingTouchViewportRef.current;
+    if (pending) {
+      pendingTouchViewportRef.current = null;
+      viewportRef.current = pending;
+      setViewport(pending);
+    }
+  }, []);
+
   useEffect(() => {
     return () => {
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
+      }
+      if (touchRafIdRef.current !== null) {
+        cancelAnimationFrame(touchRafIdRef.current);
+        touchRafIdRef.current = null;
       }
     };
   }, []);
@@ -1366,8 +1428,9 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     };
   }, [docName]);
 
-  // Auto-fetch extracted text for document cards missing text
+  // Auto-fetch extracted text for document cards missing text (skip on read-only viewers to avoid RAM/network storms)
   useEffect(() => {
+    if (isViewerMode.value) return;
     for (const node of nodesList) {
       const matchesLegacyDoc = Boolean(
         (node.fileName || '').match(/\.(docx?|xlsx?|txt|md|csv|tsv|json|js|ts|py|html|css|pdf|rtf|odt|ods)$/i)
@@ -1810,7 +1873,11 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         const newX = anchor.x - (anchor.x - baseX) * (newZoom / curZoom);
         const newY = anchor.y - (anchor.y - baseY) * (newZoom / curZoom);
 
-        animateToViewport({ x: newX, y: newY, zoom: newZoom }, true);
+        if (isMobileMemoryConstrained) {
+          scheduleTouchViewportUpdate({ x: newX, y: newY, zoom: newZoom });
+        } else {
+          animateToViewport({ x: newX, y: newY, zoom: newZoom }, true);
+        }
       }
       return;
     }
@@ -1860,10 +1927,15 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       state.lastX = touch.clientX;
       state.lastY = touch.clientY;
 
-      animateToViewport({
+      const nextPanTarget = {
         x: targetViewportRef.current.x + dx,
         y: targetViewportRef.current.y + dy
-      }, true);
+      };
+      if (isMobileMemoryConstrained) {
+        scheduleTouchViewportUpdate(nextPanTarget);
+      } else {
+        animateToViewport(nextPanTarget, true);
+      }
     }
   };
 
@@ -1871,6 +1943,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     const state = touchStateRef.current;
 
     if (e.touches.length === 0) {
+      flushPendingTouchViewport();
       if (!state.moved && state.mode === 'pan') {
         const tool = activeToolRef.current;
         const pos = screenToCanvas(state.startX, state.startY);
@@ -4614,7 +4687,10 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     isViewportSettled,
     canvasDpr
   );
-  const canvasTextRendering = computeCanvasTextRendering(viewport.zoom);
+  const canvasTextRendering = getMobileSafeTextRendering(
+    isMobileMemoryConstrained,
+    computeCanvasTextRendering(viewport.zoom)
+  );
 
   return (
     <div
@@ -6577,6 +6653,27 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                     );
                   }
 
+                  if (
+                    shouldUseSimplifiedMobileCard(
+                      isMobileMemoryConstrained,
+                      node.w,
+                      node.h,
+                      viewport.zoom,
+                      isSelected
+                    )
+                  ) {
+                    return (
+                      <div class="mobile-lod-card-shell" data-testid="mobile-lod-note">
+                        <div class="mobile-lod-card-title">{noteMeta?.title || node.text || t('notes.untitled')}</div>
+                        <div class="mobile-lod-card-lines" aria-hidden="true">
+                          <span />
+                          <span />
+                          <span />
+                        </div>
+                      </div>
+                    );
+                  }
+
                   return (
                     <NoteCardContent
                       noteId={node.noteId!}
@@ -6588,16 +6685,25 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                 })()
               ) : isImage ? (
                 <div class="node-image-container" onMouseDown={(e) => handleNodePointerDown(node, e as any)}>
-                  <img
-                    src={
-                      getSafeAttachmentUrl(node.fileDataUrl, undefined) ||
-                      getSafeAttachmentUrl(node.imageUrl, node.fileHash) ||
-                      ''
-                    }
-                    alt={node.fileName || node.text || t('canvas.screenshot')}
-                    class="node-rendered-img"
-                    style={{ width: '100%', height: '100%', objectFit: 'fill', pointerEvents: 'none' }}
-                  />
+                  {shouldMountImageOnMobile(isMobileMemoryConstrained, node.w, node.h, viewport.zoom) ? (
+                    <img
+                      src={
+                        getSafeAttachmentUrl(node.imageUrl, node.fileHash) ||
+                        getSafeAttachmentUrl(node.fileDataUrl, undefined) ||
+                        ''
+                      }
+                      alt={node.fileName || node.text || t('canvas.screenshot')}
+                      class="node-rendered-img"
+                      loading="lazy"
+                      decoding="async"
+                      style={{ width: '100%', height: '100%', objectFit: 'fill', pointerEvents: 'none' }}
+                    />
+                  ) : (
+                    <div class="mobile-lod-card-shell" data-testid="mobile-lod-image">
+                      <Icon name="image" size={24} />
+                      <div class="mobile-lod-card-title">{node.fileName || node.text || t('canvas.screenshot')}</div>
+                    </div>
+                  )}
                 </div>
               ) : (node.fileHash || node.type === 'file' || Boolean(node.extractedText)) ? (
                 (() => {
@@ -6848,28 +6954,51 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                                   }}
                                 />
                               )}
-                              <ErrorBoundary
-                                section={`pdf-${node.id}`}
-                                onError={() => {
-                                  setPdfNativeModeMap((prev) => ({ ...prev, [node.id]: true }));
-                                }}
-                                fallback={
-                                  <div class="pdf-viewer-error" role="alert">
-                                    <span>PDF preview unavailable — use Native or Download above</span>
-                                  </div>
-                                }
-                              >
-                                <PdfDocumentViewer
-                                  src={pdfPrimaryUrl}
-                                  fallbackSrc={pdfFallbackDataUrl}
-                                  title={node.fileName || 'PDF'}
-                                  cardWidth={node.w}
-                                  onWheelCheck={shouldCardOwnWheel}
-                                  onLoadError={() => {
+                              {shouldMountHeavyPdfOnMobile(
+                                isMobileMemoryConstrained,
+                                node.w,
+                                node.h,
+                                viewport.zoom,
+                                Boolean(mobileLoadedPdfs[node.id])
+                              ) ? (
+                                <ErrorBoundary
+                                  section={`pdf-${node.id}`}
+                                  onError={() => {
                                     setPdfNativeModeMap((prev) => ({ ...prev, [node.id]: true }));
                                   }}
-                                />
-                              </ErrorBoundary>
+                                  fallback={
+                                    <div class="pdf-viewer-error" role="alert">
+                                      <span>PDF preview unavailable — use Native or Download above</span>
+                                    </div>
+                                  }
+                                >
+                                  <PdfDocumentViewer
+                                    src={pdfPrimaryUrl}
+                                    fallbackSrc={pdfFallbackDataUrl}
+                                    title={node.fileName || 'PDF'}
+                                    cardWidth={node.w}
+                                    onWheelCheck={shouldCardOwnWheel}
+                                    onLoadError={() => {
+                                      setPdfNativeModeMap((prev) => ({ ...prev, [node.id]: true }));
+                                    }}
+                                  />
+                                </ErrorBoundary>
+                              ) : (
+                                <div class="mobile-pdf-deferred-placeholder" data-testid="mobile-pdf-deferred">
+                                  <Icon name="file-text" size={28} />
+                                  <div class="mobile-pdf-deferred-name">{node.fileName || 'PDF'}</div>
+                                  <button
+                                    type="button"
+                                    class="mobile-pdf-load-btn"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setMobileLoadedPdfs((prev) => ({ ...prev, [node.id]: true }));
+                                    }}
+                                  >
+                                    Tap to load PDF
+                                  </button>
+                                </div>
+                              )}
                             </div>
                           )
                         ) : (
@@ -6896,6 +7025,26 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                         )
                       ) : (
                         (() => {
+                          if (
+                            shouldUseSimplifiedMobileCard(
+                              isMobileMemoryConstrained,
+                              node.w,
+                              node.h,
+                              viewport.zoom,
+                              isSelected
+                            )
+                          ) {
+                            return (
+                              <div class="mobile-lod-card-shell" data-testid="mobile-lod-doc">
+                                <div class="mobile-lod-card-title">{node.fileName || node.text || t('canvas.document')}</div>
+                                <div class="mobile-lod-card-lines" aria-hidden="true">
+                                  <span />
+                                  <span />
+                                  <span />
+                                </div>
+                              </div>
+                            );
+                          }
                           if (parsedWorkbook) {
                             const activeIdx = workbookSheetMap[node.id] || 0;
                             const currentSheet = parsedWorkbook.sheets[activeIdx] || parsedWorkbook.sheets[0];
@@ -8459,7 +8608,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
             zIndex: 25
           }}
         >
-          {nodesList
+          {visibleNodes
             .filter((n) => !n.deleted && n.type === 'drawing')
             .map((drawNode) => {
               const mode =

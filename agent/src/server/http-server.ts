@@ -295,16 +295,29 @@ export class AgentHttpServer {
         reply.setCookie('doks_bridge', queryBridgeToken, bridgeCookieOpts);
       }
 
-      // Check query parameter for magic link password ?pwd=... or ?key=... (constant-time comparison)
+      // Check query parameter for magic link password ?pwd=... or ?key=... (constant-time + shared rate limit)
       const configuredPassword = process.env.DOKS_PASSWORD || process.env.TEAM_PASSWORD || '';
       const queryPwd = (req.query as any)?.pwd || (req.query as any)?.key;
       if (configuredPassword && queryPwd && typeof queryPwd === 'string') {
+        const rateLimit = this.checkLoginRateLimit(req);
+        if (rateLimit.blocked) {
+          reply.header('Retry-After', rateLimit.retryAfter.toString());
+          reply.code(429).send({
+            ok: false,
+            error: 'Too many failed login attempts. Please try again in 1 minute.',
+            retryAfter: rateLimit.retryAfter
+          });
+          return;
+        }
         const hashQuery = crypto.createHash('sha256').update(queryPwd, 'utf8').digest();
         const hashExpected = crypto.createHash('sha256').update(configuredPassword, 'utf8').digest();
         if (crypto.timingSafeEqual(hashQuery, hashExpected)) {
+          this.clearLoginAttempts(req);
           const cookieOpts = this.getSessionCookieOptions(req);
           reply.setCookie('doks_session', this.sessionToken, cookieOpts);
           reply.setCookie('doks_peer', this.peerSessionToken, cookieOpts);
+        } else {
+          this.recordFailedLoginAttempt(req);
         }
       }
 
@@ -585,32 +598,59 @@ export class AgentHttpServer {
     }
   }
 
+  private getClientIp(req: any): string {
+    return (req.ip || req.raw?.socket?.remoteAddress || req.socket?.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+  }
+
+  private checkLoginRateLimit(req: any): { blocked: boolean; retryAfter: number } {
+    const clientIp = this.getClientIp(req);
+    const now = Date.now();
+    // Periodically prune expired rate-limit entries to prevent unbounded memory growth
+    if (this.loginAttempts.size > 100) {
+      for (const [ip, rec] of this.loginAttempts.entries()) {
+        if (now >= rec.resetAt) this.loginAttempts.delete(ip);
+      }
+    }
+    const attempt = this.loginAttempts.get(clientIp);
+    if (attempt && attempt.count >= 5 && now < attempt.resetAt) {
+      return { blocked: true, retryAfter: Math.ceil((attempt.resetAt - now) / 1000) };
+    }
+    return { blocked: false, retryAfter: 0 };
+  }
+
+  private recordFailedLoginAttempt(req: any): void {
+    const clientIp = this.getClientIp(req);
+    const now = Date.now();
+    const attempt = this.loginAttempts.get(clientIp);
+    const newCount = (attempt && now < attempt.resetAt ? attempt.count : 0) + 1;
+    this.loginAttempts.set(clientIp, {
+      count: newCount,
+      resetAt: attempt && now < attempt.resetAt ? attempt.resetAt : now + 60_000
+    });
+  }
+
+  private clearLoginAttempts(req: any): void {
+    this.loginAttempts.delete(this.getClientIp(req));
+  }
+
   private setupRoutes(): void {
     // POST /api/auth/login: Team password authentication with constant-time check & rate limiting (1.4)
     this.fastify.post('/api/auth/login', async (req, reply) => {
-      const clientIp = (req.ip || req.raw?.socket?.remoteAddress || req.socket?.remoteAddress || 'unknown').replace(/^::ffff:/, '');
-      const now = Date.now();
-      // Periodically prune expired rate-limit entries to prevent unbounded memory growth
-      if (this.loginAttempts.size > 100) {
-        for (const [ip, rec] of this.loginAttempts.entries()) {
-          if (now >= rec.resetAt) this.loginAttempts.delete(ip);
-        }
-      }
-      const attempt = this.loginAttempts.get(clientIp);
-
-      if (attempt && attempt.count >= 5 && now < attempt.resetAt) {
-        const retryAfter = Math.ceil((attempt.resetAt - now) / 1000);
-        reply.header('Retry-After', retryAfter.toString());
+      const rateLimit = this.checkLoginRateLimit(req);
+      if (rateLimit.blocked) {
+        reply.header('Retry-After', rateLimit.retryAfter.toString());
         return reply.code(429).send({
           ok: false,
           error: 'Too many failed login attempts. Please try again in 1 minute.',
-          retryAfter
+          retryAfter: rateLimit.retryAfter
         });
       }
 
       const configuredPassword = process.env.DOKS_PASSWORD || process.env.TEAM_PASSWORD || '';
       if (!configuredPassword) {
-        return { ok: true, token: this.sessionToken };
+        // Never leak the privileged host session token to non-loopback LAN peers when no password is set
+        const isLoopback = this.isLoopbackRequest(req);
+        return { ok: true, token: isLoopback ? this.sessionToken : this.peerSessionToken };
       }
       const body = req.body as any;
       const candidate = (body?.password || '').toString();
@@ -621,7 +661,7 @@ export class AgentHttpServer {
       const isMatch = crypto.timingSafeEqual(hashCandidate, hashExpected);
 
       if (isMatch) {
-        this.loginAttempts.delete(clientIp);
+        this.clearLoginAttempts(req);
         const cookieOpts = this.getSessionCookieOptions(req);
         reply.setCookie('doks_session', this.sessionToken, cookieOpts);
         reply.setCookie('doks_peer', this.peerSessionToken, cookieOpts);
@@ -629,11 +669,7 @@ export class AgentHttpServer {
       }
 
       // Record failed attempt
-      const newCount = (attempt && now < attempt.resetAt ? attempt.count : 0) + 1;
-      this.loginAttempts.set(clientIp, {
-        count: newCount,
-        resetAt: attempt && now < attempt.resetAt ? attempt.resetAt : now + 60_000
-      });
+      this.recordFailedLoginAttempt(req);
 
       return reply.code(403).send({ ok: false, error: 'Invalid team password' });
     });
@@ -1983,27 +2019,38 @@ export class AgentHttpServer {
         this.peerService.on('awareness', peerAwarenessListener);
 
         // Handle sync and awareness between local web UI and docManager
+        const MAX_WS_SUBSCRIBED_DOCS = 64;
+        const isValidWsDocName = (name: unknown): name is string =>
+          typeof name === 'string' && name.length > 0 && name.length <= 160 && /^[a-zA-Z0-9:_./-]+$/.test(name);
+        const canViewerAccessDoc = (name: string): boolean => {
+          if (this.docManager.getDoc(name)) return true;
+          return name === DOC_INDEX || name === getScopedIndexDocName('team');
+        };
+
         socket.on('message', (raw: Buffer | string) => {
           try {
             const text = typeof raw === 'string' ? raw : raw.toString('utf8');
             const msg = decodeMessage(text);
 
             const docName = 'docName' in msg ? (msg as any).docName : undefined;
+            if (docName !== undefined && !isValidWsDocName(docName)) {
+              return;
+            }
             const isSoloDoc = typeof docName === 'string' && (docName.startsWith('solo:') || docName.includes(':solo:'));
             if (isSoloDoc && !currentClient.isHost) {
               return;
             }
 
             if (msg.type === 'sync') {
+              if (!isValidWsDocName(msg.docName)) return;
               const data = base64ToUint8Array(msg.data);
 
               // If socket is in read-only viewer mode:
               if (isViewer) {
                 // Check Yjs message type (first byte): syncStep1 = 0, syncStep2 = 1, syncUpdate = 2
-                // A read-only viewer must only send syncStep1
+                // A read-only viewer must only send syncStep1 and cannot instantiate arbitrary new docs
                 const syncType = data[0];
-                if (syncType === 2 || syncType === 1) {
-                  // Ignore mutations from read-only bridge viewer
+                if (syncType === 2 || syncType === 1 || !canViewerAccessDoc(msg.docName)) {
                   return;
                 }
               }
@@ -2071,8 +2118,14 @@ export class AgentHttpServer {
                 this.peerService.broadcastAwareness(msg.docName, data);
               }
             } else if (msg.type === 'subscribe') {
-              // B21: selective subscription
-              if (msg.docName) {
+              // B21: selective subscription with viewer doc-creation guard & subscription cap
+              if (isValidWsDocName(msg.docName)) {
+                if (isViewer && !canViewerAccessDoc(msg.docName)) {
+                  return;
+                }
+                if (!currentClient.subscribedDocs.has(msg.docName) && currentClient.subscribedDocs.size >= MAX_WS_SUBSCRIBED_DOCS) {
+                  return;
+                }
                 currentClient.subscribedDocs.add(msg.docName);
                 // Send server's SyncStep1 to prompt client to upload any cached/offline data
                 const serverStep1 = this.docManager.createSyncStep1Message(msg.docName);

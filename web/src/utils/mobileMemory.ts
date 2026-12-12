@@ -155,3 +155,96 @@ export function shouldInlineFileDataUrl(
   }
   return fileSizeBytes <= 2 * 1024 * 1024;
 }
+
+/**
+ * On constrained mobile browsers (iOS Safari / WKWebView / Telegram in-app browser),
+ * avoid mounting PDF.js workers + canvases when zoomed out to an overview (e.g. 9-15%)
+ * where the card is too small to read. Mount only when zoomed in or tapped by the user.
+ */
+export function shouldMountHeavyPdfOnMobile(
+  isMobile: boolean,
+  nodeWidth: number,
+  nodeHeight: number,
+  zoom: number,
+  userForcedOpen: boolean
+): boolean {
+  if (!isMobile) return true;
+  if (userForcedOpen) return true;
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  const maxScreenDim = Math.max(
+    Number.isFinite(nodeWidth) ? nodeWidth : 0,
+    Number.isFinite(nodeHeight) ? nodeHeight : 0
+  ) * safeZoom;
+  return maxScreenDim >= 180;
+}
+
+/**
+ * On constrained mobile browsers, defer full RGBA image decoding when the image card
+ * occupies only a tiny thumbnail area on screen during zoomed-out board overviews.
+ */
+export function shouldMountImageOnMobile(
+  isMobile: boolean,
+  nodeWidth: number,
+  nodeHeight: number,
+  zoom: number
+): boolean {
+  if (!isMobile) return true;
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  const maxScreenDim = Math.max(
+    Number.isFinite(nodeWidth) ? nodeWidth : 0,
+    Number.isFinite(nodeHeight) ? nodeHeight : 0
+  ) * safeZoom;
+  return maxScreenDim >= 56;
+}
+
+/**
+ * On constrained mobile browsers, simplify heavy nested card subtrees (markdown notes,
+ * rich documents, spreadsheets, code blocks) into lightweight preview shells while zoomed
+ * far out (< 22% zoom and small on screen) to avoid CoreAnimation tile/DOM OOM crashes.
+ */
+export function shouldUseSimplifiedMobileCard(
+  isMobile: boolean,
+  nodeWidth: number,
+  nodeHeight: number,
+  zoom: number,
+  isSelected: boolean
+): boolean {
+  if (!isMobile || isSelected) return false;
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  if (safeZoom >= 0.22) return false;
+  const maxScreenDim = Math.max(
+    Number.isFinite(nodeWidth) ? nodeWidth : 0,
+    Number.isFinite(nodeHeight) ? nodeHeight : 0
+  ) * safeZoom;
+  return maxScreenDim < 110;
+}
+
+/**
+ * iOS WebKit disables CoreText glyph caching when `text-rendering: geometricPrecision`
+ * is active, tessellating every character into GPU vector paths on every pan/pinch frame.
+ * Always use `auto` on constrained mobile browsers.
+ */
+export function getMobileSafeTextRendering(
+  isMobile: boolean,
+  desktopMode: 'geometricPrecision' | 'auto'
+): 'geometricPrecision' | 'auto' {
+  return isMobile ? 'auto' : desktopMode;
+}
+
+/**
+ * Prevents post-sync `Y.encodeStateAsUpdate` + IndexedDB structured-clone RAM spikes
+ * from crashing constrained iOS WebKit tabs (especially read-only mobile viewers).
+ */
+export function shouldPersistDocToIndexedDb(
+  isMobile: boolean,
+  isViewer: boolean,
+  byteLength: number
+): boolean {
+  if (!Number.isFinite(byteLength) || byteLength <= 0) return false;
+  if (isMobile) {
+    if (isViewer) return false;
+    return byteLength <= 2 * 1024 * 1024;
+  }
+  return byteLength <= 25 * 1024 * 1024;
+}
+

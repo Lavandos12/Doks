@@ -269,6 +269,100 @@ describe('v99 iOS WebKit Memory Safeguards & Persistent Auth Sessions', () => {
 
       expect(cssSrc).not.toMatch(/\.canvas-svg-layer\s*\{[^}]*10000px/);
       expect(cssSrc).toContain('@supports (-webkit-touch-callout: none)');
+      expect(cssSrc).toContain('.doks-mobile-lite .board-node-box:not(.selected)');
+    });
+
+    it('enforces shared rate limiting on ?pwd= magic-link attempts and blocks passwordless LAN peer-to-host token escalation', async () => {
+      const savedPwd = process.env.DOKS_PASSWORD;
+      const savedTeamPwd = process.env.TEAM_PASSWORD;
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'doks-v99-audit-'));
+      const statePath = path.join(tmp, 'state');
+      const vaultPath = path.join(tmp, 'vault');
+      fs.mkdirSync(statePath, { recursive: true });
+      fs.mkdirSync(vaultPath, { recursive: true });
+
+      process.env.DOKS_PASSWORD = 'audit-secret-password';
+      delete process.env.TEAM_PASSWORD;
+
+      const dm = new DocManager(new StateStore(statePath));
+      const config: AgentConfig = {
+        agentId: 'audit-agent-1',
+        memberName: 'Host',
+        memberColor: '#6366f1',
+        peerPort: 14955,
+        webPort: 13955,
+        teamKey: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        peers: [],
+        statePath,
+        vaultPath
+      };
+      const ps = new PeerService(config, dm);
+      const srv = new AgentHttpServer({ config, docManager: dm, peerService: ps });
+      const fastify = (srv as any).fastify;
+
+      try {
+        // 5 wrong magic-link attempts should trigger 429 on the 6th attempt
+        for (let i = 0; i < 5; i++) {
+          const res = await fastify.inject({
+            method: 'GET',
+            url: `/api/status?pwd=wrong-guess-${i}`,
+            headers: { host: 'doks.onrender.com', 'x-forwarded-proto': 'https' }
+          });
+          expect(res.statusCode).toBe(200);
+          expect(res.json().authenticated).toBe(false);
+        }
+
+        const throttled = await fastify.inject({
+          method: 'GET',
+          url: '/api/status?pwd=audit-secret-password',
+          headers: { host: 'doks.onrender.com', 'x-forwarded-proto': 'https' }
+        });
+        expect(throttled.statusCode).toBe(429);
+
+        // When password is unset, remote non-loopback POST /api/auth/login must NOT issue host sessionToken
+        delete process.env.DOKS_PASSWORD;
+        const dm2 = new DocManager(new StateStore(path.join(tmp, 'state2')));
+        const ps2 = new PeerService({ ...config, peerPort: 14956, webPort: 13956, statePath: path.join(tmp, 'state2') }, dm2);
+        const srv2 = new AgentHttpServer({ config: { ...config, peerPort: 14956, webPort: 13956, statePath: path.join(tmp, 'state2') }, docManager: dm2, peerService: ps2 });
+        const fastify2 = (srv2 as any).fastify;
+
+        try {
+          const remoteLogin = await fastify2.inject({
+            method: 'POST',
+            url: '/api/auth/login',
+            headers: { host: '192.168.1.50:3000', 'x-forwarded-for': '192.168.1.99' }
+          });
+          expect(remoteLogin.statusCode).toBe(200);
+          const remoteToken = remoteLogin.json().token as string;
+          expect(remoteToken).toBe((srv2 as any).peerSessionToken);
+          expect(remoteToken).not.toBe((srv2 as any).sessionToken);
+
+          const soloProbe = await fastify2.inject({
+            method: 'GET',
+            url: '/api/boards?scope=solo',
+            headers: {
+              host: '192.168.1.50:3000',
+              'x-forwarded-for': '192.168.1.99',
+              'x-doks-token': remoteToken
+            }
+          });
+          expect(soloProbe.statusCode).toBe(403);
+        } finally {
+          await fastify2.close();
+          await ps2.stop();
+          dm2.destroy();
+        }
+      } finally {
+        if (savedPwd === undefined) delete process.env.DOKS_PASSWORD;
+        else process.env.DOKS_PASSWORD = savedPwd;
+        if (savedTeamPwd === undefined) delete process.env.TEAM_PASSWORD;
+        else process.env.TEAM_PASSWORD = savedTeamPwd;
+        await fastify.close();
+        await ps.stop();
+        dm.destroy();
+        try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
+      }
     });
   });
 });
+

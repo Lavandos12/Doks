@@ -9238,27 +9238,174 @@ html, body, #app, .app-layout {
   color: #94a3b8;
 }
 
-/* iOS WebKit GPU Memory Safeguard: avoid multi-layer backdrop blur & giant layer promotion OOM reloads */
+/* Lightweight mobile LOD card & deferred PDF placeholders */
+.mobile-lod-card-shell {
+  width: 100%;
+  height: 100%;
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  background: rgba(20, 22, 32, 0.92);
+  color: #cbd5e1;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.mobile-lod-card-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #e2e8f0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mobile-lod-card-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mobile-lod-card-lines span {
+  display: block;
+  height: 8px;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.22);
+  width: 85%;
+}
+
+.mobile-lod-card-lines span:nth-child(2) {
+  width: 68%;
+}
+
+.mobile-lod-card-lines span:nth-child(3) {
+  width: 48%;
+}
+
+.mobile-pdf-deferred-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 20px;
+  background: #141620;
+  color: #94a3b8;
+  text-align: center;
+  box-sizing: border-box;
+}
+
+.mobile-pdf-deferred-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: #e2e8f0;
+  max-width: 90%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobile-pdf-load-btn {
+  position: relative;
+  z-index: 12;
+  padding: 8px 16px;
+  border-radius: 8px;
+  border: 1px solid rgba(129, 140, 248, 0.45);
+  background: rgba(99, 102, 241, 0.2);
+  color: #e0e7ff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* iOS / Constrained Mobile WebKit GPU Memory Safeguard:
+ * Eliminates CALayer / UIScrollView backing-store explosion on unselected cards,
+ * disables expensive offscreen shadow/filter/backdrop-filter passes, and keeps
+ * WebKit tabs well below the ~150-220MB Jetsam kill threshold. */
+.doks-mobile-lite .board-transform-layer,
+.doks-mobile-lite .remote-cursor-pointer {
+  will-change: auto !important;
+  backface-visibility: visible !important;
+  text-rendering: auto !important;
+}
+
+.doks-mobile-lite .board-node-box {
+  box-shadow: none !important;
+}
+
+.doks-mobile-lite .board-node-box svg,
+.doks-mobile-lite .board-node-box svg *,
+.doks-mobile-lite .chart-svg-render {
+  filter: none !important;
+}
+
+/* Critical: unselected cards must NOT allocate independent UIScrollView/CALayer backing stores */
+.doks-mobile-lite .board-node-box:not(.selected) .scrollable-card-content,
+.doks-mobile-lite .board-node-box:not(.selected) .note-card-content-view,
+.doks-mobile-lite .board-node-box:not(.selected) .node-doc-page-container,
+.doks-mobile-lite .board-node-box:not(.selected) .node-table-wrapper,
+.doks-mobile-lite .board-node-box:not(.selected) .excel-grid-scroll-area,
+.doks-mobile-lite .board-node-box:not(.selected) .checklist-items-list,
+.doks-mobile-lite .board-node-box:not(.selected) .kanban-board-columns,
+.doks-mobile-lite .board-node-box:not(.selected) .code-textarea-editor,
+.doks-mobile-lite .board-node-box:not(.selected) .node-file-reader-body {
+  overflow: hidden !important;
+  -webkit-overflow-scrolling: auto !important;
+}
+
+/* Disable backdrop blur across all floating UI chrome & modals on constrained mobile */
+.doks-mobile-lite *,
+.doks-mobile-lite *::before,
+.doks-mobile-lite *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
 @supports (-webkit-touch-callout: none) {
-  .board-transform-layer {
+  .board-transform-layer,
+  .remote-cursor-pointer {
     will-change: auto !important;
     backface-visibility: visible !important;
+    text-rendering: auto !important;
   }
 
-  .liquid-glass-surface,
-  .miro-creation-dock,
-  .miro-undo-redo-pill,
-  .zoom-hud-pill,
-  .floating-inspector-bar,
-  .floating-edge-pill,
-  .top-right-island,
-  .top-left-brand-pill,
-  .miro-flyout-menu,
-  .miro-flyout-panel,
-  .pdf-page-indicator {
+  .board-node-box {
+    box-shadow: none !important;
+  }
+
+  .board-node-box svg,
+  .board-node-box svg *,
+  .chart-svg-render {
+    filter: none !important;
+  }
+
+  .board-node-box:not(.selected) .scrollable-card-content,
+  .board-node-box:not(.selected) .note-card-content-view,
+  .board-node-box:not(.selected) .node-doc-page-container,
+  .board-node-box:not(.selected) .node-table-wrapper,
+  .board-node-box:not(.selected) .excel-grid-scroll-area,
+  .board-node-box:not(.selected) .checklist-items-list,
+  .board-node-box:not(.selected) .kanban-board-columns,
+  .board-node-box:not(.selected) .code-textarea-editor,
+  .board-node-box:not(.selected) .node-file-reader-body {
+    overflow: hidden !important;
+    -webkit-overflow-scrolling: auto !important;
+  }
+
+  *,
+  *::before,
+  *::after {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
   }
 }
+
+
 
 

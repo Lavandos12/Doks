@@ -110,3 +110,45 @@ test('shouldInlineFileDataUrl avoids bloating Yjs with server-stored PDFs and la
   assert.equal(shouldInlineFileDataUrl(1_500_000, false, false), true);
   assert.equal(shouldInlineFileDataUrl(3_000_000, false, false), false);
 });
+
+test('mobile LOD helpers defer heavy PDFs, images, and tiny doc subtrees at 9-10% overview zoom', async () => {
+  const {
+    shouldMountHeavyPdfOnMobile,
+    shouldMountImageOnMobile,
+    shouldUseSimplifiedMobileCard,
+    getMobileSafeTextRendering,
+    shouldPersistDocToIndexedDb
+  } = await import('./mobileMemory.js');
+
+  // Desktop always mounts immediately
+  assert.equal(shouldMountHeavyPdfOnMobile(false, 420, 540, 0.1, false), true);
+  assert.equal(shouldMountImageOnMobile(false, 300, 200, 0.1), true);
+  assert.equal(shouldUseSimplifiedMobileCard(false, 420, 540, 0.1, false), false);
+  assert.equal(getMobileSafeTextRendering(false, 'geometricPrecision'), 'geometricPrecision');
+
+  // iPhone at 10% zoom: 420x540 PDF is 54px tall -> defer until zoomed in or tapped
+  assert.equal(shouldMountHeavyPdfOnMobile(true, 420, 540, 0.1, false), false);
+  assert.equal(shouldMountHeavyPdfOnMobile(true, 420, 540, 0.1, true), true);
+  assert.equal(shouldMountHeavyPdfOnMobile(true, 420, 540, 0.5, false), true);
+
+  // iPhone at 10% zoom: 300x200 image is 30px -> defer; zoomed to 40% (120px) -> mount
+  assert.equal(shouldMountImageOnMobile(true, 300, 200, 0.1), false);
+  assert.equal(shouldMountImageOnMobile(true, 300, 200, 0.4), true);
+
+  // iPhone at 10% zoom: small 420x540 card (54px) -> simplified; huge 1400x800 card (140px) -> visible
+  assert.equal(shouldUseSimplifiedMobileCard(true, 420, 540, 0.1, false), true);
+  assert.equal(shouldUseSimplifiedMobileCard(true, 420, 540, 0.1, true), false);
+  assert.equal(shouldUseSimplifiedMobileCard(true, 1400, 800, 0.1, false), false);
+  assert.equal(shouldUseSimplifiedMobileCard(true, 420, 540, 0.35, false), false);
+
+  // Mobile always uses auto text-rendering (never geometricPrecision)
+  assert.equal(getMobileSafeTextRendering(true, 'geometricPrecision'), 'auto');
+  assert.equal(getMobileSafeTextRendering(true, 'auto'), 'auto');
+
+  // Mobile viewers never duplicate board state into IndexedDB; mobile editors cap at 2MB
+  assert.equal(shouldPersistDocToIndexedDb(true, true, 100_000), false);
+  assert.equal(shouldPersistDocToIndexedDb(true, false, 500_000), true);
+  assert.equal(shouldPersistDocToIndexedDb(true, false, 3_000_000), false);
+  assert.equal(shouldPersistDocToIndexedDb(false, false, 10_000_000), true);
+});
+

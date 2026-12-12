@@ -1,11 +1,16 @@
 import * as Y from 'yjs';
+import { isConstrainedMobileBrowser, shouldPersistDocToIndexedDb } from '../utils/mobileMemory.js';
 
 const DB_NAME = 'doks_client_cache';
 const STORE_NAME = 'yjs_docs';
 
+let sharedDbPromise: Promise<IDBDatabase> | null = null;
+
 function openDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (sharedDbPromise) return sharedDbPromise;
+  sharedDbPromise = new Promise((resolve, reject) => {
     if (typeof window === 'undefined' || !window.indexedDB) {
+      sharedDbPromise = null;
       return reject(new Error('IndexedDB not supported in this environment'));
     }
     const req = window.indexedDB.open(DB_NAME, 1);
@@ -15,9 +20,19 @@ function openDatabase(): Promise<IDBDatabase> {
         db.createObjectStore(STORE_NAME);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => {
+        sharedDbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      sharedDbPromise = null;
+      reject(req.error);
+    };
   });
+  return sharedDbPromise;
 }
 
 export async function loadDocFromIndexedDb(docName: string, doc: Y.Doc): Promise<boolean> {
@@ -47,12 +62,25 @@ export async function loadDocFromIndexedDb(docName: string, doc: Y.Doc): Promise
   }
 }
 
-export async function saveDocToIndexedDb(docName: string, doc: Y.Doc): Promise<void> {
+export async function saveDocToIndexedDb(
+  docName: string,
+  doc: Y.Doc,
+  options?: { isViewer?: boolean }
+): Promise<void> {
   try {
+    const isMobile = isConstrainedMobileBrowser();
+    const isViewer = Boolean(options?.isViewer);
+    // Avoid encoding huge Yjs state into RAM on mobile viewers at all
+    if (isMobile && isViewer) return;
+
     const state = Y.encodeStateAsUpdate(doc);
+    if (!shouldPersistDocToIndexedDb(isMobile, isViewer, state.byteLength)) {
+      return;
+    }
     const db = await openDatabase();
     const tx = db.transaction(STORE_NAME, 'readwrite');
     const store = tx.objectStore(STORE_NAME);
     store.put(state, docName);
   } catch {}
 }
+

@@ -16,6 +16,7 @@ import {
 } from '@doks/shared';
 import { api, type AgentStatusResponse } from '../api/client.js';
 import { loadDocFromIndexedDb, saveDocToIndexedDb } from './indexeddb-cache.js';
+import { isConstrainedMobileBrowser } from '../utils/mobileMemory.js';
 
 export type AgentStatusInfo = AgentStatusResponse;
 
@@ -45,21 +46,29 @@ export class YjsClient {
     this.startStatusPolling();
   }
 
+  private lastStatusJson = '';
+
   private startStatusPolling(): void {
     if (typeof window === 'undefined') return;
+    const pollIntervalMs = isConstrainedMobileBrowser() ? 12000 : 4000;
     const fetchStatus = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       try {
         const data = await api.getStatus();
         const wasBlocked = this.authBlocked;
         this.authBlocked = Boolean(data.passwordRequired && !data.authenticated);
-        agentStatus.value = data;
+        const serialized = JSON.stringify(data);
+        if (serialized !== this.lastStatusJson) {
+          this.lastStatusJson = serialized;
+          agentStatus.value = data;
+        }
         if (wasBlocked && !this.authBlocked && !this.isConnected) {
           this.reconnect();
         }
       } catch {}
     };
     fetchStatus();
-    this.statusPollTimer = window.setInterval(fetchStatus, 4000);
+    this.statusPollTimer = window.setInterval(fetchStatus, pollIntervalMs);
   }
 
   public notifyAuthenticated(token?: string): void {
@@ -199,17 +208,30 @@ export class YjsClient {
       this.docs.set(docName, doc);
       this.activeSubscriptions.add(docName);
 
-      // Hydrate immediately from browser storage
-      loadDocFromIndexedDb(docName, doc);
+      const isMobile = isConstrainedMobileBrowser();
+      const isCloudHost =
+        typeof window !== 'undefined' &&
+        window.location.hostname !== 'localhost' &&
+        window.location.hostname !== '127.0.0.1';
 
-      // Save on updates with debounce
+      // On constrained mobile browsers accessing a live cloud board, skip pre-hydrating
+      // stale IndexedDB board blobs so we never flash outdated state or double memory
+      // before the live WebSocket sync arrives.
+      const skipMobileCloudBoardCache = isMobile && isCloudHost && docName.includes(':board:');
+      if (!skipMobileCloudBoardCache) {
+        loadDocFromIndexedDb(docName, doc);
+      }
+
+      // Save on updates with debounce (longer on mobile to avoid post-sync RAM spikes)
       let saveTimeout: any = null;
+      const saveDelayMs = isMobile ? 3500 : 500;
       doc.on('update', (update: Uint8Array, origin: any) => {
-        if (origin !== 'indexeddb') {
+        if (origin !== 'indexeddb' && !skipMobileCloudBoardCache) {
           clearTimeout(saveTimeout);
           saveTimeout = setTimeout(() => {
-            saveDocToIndexedDb(docName, doc!);
-          }, 500);
+            const viewer = Boolean(agentStatus.value?.viewerMode || isMobile);
+            saveDocToIndexedDb(docName, doc!, { isViewer: viewer && origin === 'agent' });
+          }, saveDelayMs);
         }
         if (origin !== 'agent') {
           const encoder = encoding.createEncoder();

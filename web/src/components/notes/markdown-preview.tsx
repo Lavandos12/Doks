@@ -362,15 +362,18 @@ function renderInlineMarkdown(text: string, onNavigateWikilink?: (title: string)
       );
       const src = att ? `/api/attachments/${att.hash}` : `/api/attachments/${encodeURIComponent(targetName)}`;
       const isImage = !att || (att.mime ? att.mime.startsWith('image/') : /\.(png|jpe?g|gif|webp|svg)$/i.test(targetName));
-      const targetUrl = isSafeUrl(src) ? src : '#';
+      const safeSrc = isSafeUrl(src) ? src : '';
+      const targetUrl = safeSrc || '#';
 
-      if (isImage) {
+      if (isImage && safeSrc) {
         parts.push(
           <img
             key={match.index}
-            src={src}
+            src={safeSrc}
             alt={alias || targetName}
             class="preview-embedded-image"
+            loading="lazy"
+            decoding="async"
             style={{ maxWidth: '100%', borderRadius: '8px', margin: '8px 0', display: 'block' }}
           />
         );
@@ -409,6 +412,8 @@ function renderInlineMarkdown(text: string, onNavigateWikilink?: (title: string)
             src={targetUrl}
             alt={alt}
             class="preview-embedded-image"
+            loading="lazy"
+            decoding="async"
             style={{ maxWidth: '100%', borderRadius: '8px', margin: '8px 0', display: 'block' }}
           />
         );
