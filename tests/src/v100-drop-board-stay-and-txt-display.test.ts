@@ -2,8 +2,12 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { decodeTextBuffer, isPlainTextFileName, type BoardMeta } from '@doks/shared';
+import { decodeTextBuffer, decodeTextFromDataUrl, isPlainTextFileName, type AgentConfig, type BoardMeta } from '@doks/shared';
 import { AttachmentManager } from '../../agent/src/storage/attachments.js';
+import { DocManager } from '../../agent/src/storage/doc-manager.js';
+import { StateStore } from '../../agent/src/storage/state-store.js';
+import { PeerService } from '../../agent/src/peer/peer-service.js';
+import { AgentHttpServer } from '../../agent/src/server/http-server.js';
 import { resolveActiveBoardId, resolveSplitBoardTab } from '../../web/src/utils/boardSelection.js';
 
 describe('v100 Board Retention on File Drop & .txt Content Display', () => {
@@ -154,9 +158,130 @@ describe('v100 Board Retention on File Drop & .txt Content Display', () => {
 
       const canvasSrc = fs.readFileSync(path.resolve('web/src/components/board/board-canvas.tsx'), 'utf8');
       expect(canvasSrc).toContain('shouldOpenTab: false');
+      expect(canvasSrc).toContain('decodeTextFromDataUrl');
+      expect(canvasSrc).toContain('handleUploadFileToBoardRef.current(file, x, y)');
 
       const yjsSrc = fs.readFileSync(path.resolve('web/src/state/yjs-client.ts'), 'utf8');
       expect(yjsSrc).toContain('this.attachDocPersistenceAndSync(docName, doc)');
+    });
+  });
+
+  describe('decodeTextFromDataUrl & Render S3 ephemeral-disk .txt recovery', () => {
+    it('recovers UTF-8, UTF-16LE, and Windows-1251 text directly from inline Yjs fileDataUrl', () => {
+      const utf8DataUrl = `data:text/plain;base64,${Buffer.from('Привет из AISTUDIO!\r\nLine 2', 'utf8').toString('base64')}`;
+      expect(decodeTextFromDataUrl(utf8DataUrl)).toBe('Привет из AISTUDIO!\nLine 2');
+
+      const cp1251Bytes = Buffer.from([0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2]);
+      const cp1251DataUrl = `data:application/octet-stream;base64,${cp1251Bytes.toString('base64')}`;
+      expect(decodeTextFromDataUrl(cp1251DataUrl)).toBe('Привет');
+
+      const utf16Bytes = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('Notepad TXT', 'utf16le')]);
+      const utf16DataUrl = `data:text/plain;base64,${utf16Bytes.toString('base64')}`;
+      expect(decodeTextFromDataUrl(utf16DataUrl)).toBe('Notepad TXT');
+
+      expect(decodeTextFromDataUrl('data:text/plain;charset=utf-8,Hello%20World')).toBe('Hello World');
+      expect(decodeTextFromDataUrl('')).toBe('');
+      expect(decodeTextFromDataUrl(undefined)).toBe('');
+    });
+
+    it('persists team .txt attachment blobs to S3 and restores content after ephemeral disk wipe', async () => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'doks-v100-s3-txt-'));
+      const statePath = path.join(tmp, 'state');
+      const vaultPath = path.join(tmp, 'vault');
+      const blobsDir = path.join(tmp, '.doks', 'blobs');
+      fs.mkdirSync(statePath, { recursive: true });
+      fs.mkdirSync(vaultPath, { recursive: true });
+
+      const fakeS3Store = new Map<string, Buffer>();
+      const fakeS3Storage = {
+        isConfigured: () => true,
+        uploadFile: async (remoteKey: string, localFilePath: string) => {
+          fakeS3Store.set(remoteKey, fs.readFileSync(localFilePath));
+          return true;
+        },
+        downloadFile: async (remoteKey: string, targetLocalPath: string) => {
+          const data = fakeS3Store.get(remoteKey);
+          if (!data) return false;
+          fs.mkdirSync(path.dirname(targetLocalPath), { recursive: true });
+          fs.writeFileSync(targetLocalPath, data);
+          return true;
+        }
+      };
+
+      const dm = new DocManager(new StateStore(statePath));
+      const attMgr = new AttachmentManager(vaultPath, blobsDir);
+      const config: AgentConfig = {
+        agentId: 's3-txt-agent',
+        memberName: 'Host',
+        memberColor: '#6366f1',
+        peerPort: 14981,
+        webPort: 13981,
+        teamKey: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        peers: [],
+        statePath,
+        vaultPath
+      };
+      const ps = new PeerService(config, dm, attMgr);
+      const srv = new AgentHttpServer({
+        config,
+        docManager: dm,
+        peerService: ps,
+        attachmentManager: attMgr,
+        s3Storage: fakeS3Storage as any
+      });
+      const fastify = (srv as any).fastify;
+      const token = (srv as any).sessionToken;
+
+      try {
+        const payloadText = 'Текст внутри AISTUDIO .txt\nВторая строка';
+        const uploadRes = await fastify.inject({
+          method: 'POST',
+          url: '/api/attachments?scope=team',
+          headers: {
+            host: '127.0.0.1:13981',
+            'x-doks-token': token,
+            'content-type': 'application/octet-stream',
+            'x-file-name': encodeURIComponent('AISTUDIO .txt')
+          },
+          payload: Buffer.from(payloadText, 'utf8')
+        });
+        expect(uploadRes.statusCode).toBe(200);
+        const uploaded = uploadRes.json();
+        expect(uploaded.extractedText).toBe(payloadText);
+
+        // Wait a tick for background S3 upload
+        await new Promise((r) => setTimeout(r, 30));
+        expect(fakeS3Store.has(`blobs/${uploaded.hash}`)).toBe(true);
+
+        // Simulate Render ephemeral disk wipe: remove local blob, mirror, extracted cache, and metadata
+        fs.rmSync(blobsDir, { recursive: true, force: true });
+        fs.rmSync(path.join(tmp, '.doks', 'extracted'), { recursive: true, force: true });
+        fs.rmSync(path.join(vaultPath, 'attachments'), { recursive: true, force: true });
+        fs.mkdirSync(blobsDir, { recursive: true });
+        fs.mkdirSync(path.join(tmp, '.doks', 'extracted'), { recursive: true });
+        fs.mkdirSync(path.join(vaultPath, 'attachments'), { recursive: true });
+        (attMgr as any).metadata.clear();
+        (attMgr as any).extractedCache.clear();
+
+        // Request /content after disk wipe -> must auto-restore from S3 and return full text!
+        const contentRes = await fastify.inject({
+          method: 'GET',
+          url: `/api/attachments/${uploaded.hash}/content?name=${encodeURIComponent('AISTUDIO .txt')}`,
+          headers: {
+            host: '127.0.0.1:13981',
+            'x-doks-token': token
+          }
+        });
+        expect(contentRes.statusCode).toBe(200);
+        expect(contentRes.json().extractedText).toBe(payloadText);
+      } finally {
+        await fastify.close();
+        await ps.stop();
+        dm.destroy();
+        try {
+          fs.rmSync(tmp, { recursive: true, force: true });
+        } catch {}
+      }
     });
   });
 });

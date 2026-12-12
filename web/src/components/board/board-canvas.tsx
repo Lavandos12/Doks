@@ -16,6 +16,7 @@ import {
   type WorkspaceScope,
   boardToJSONCanvas,
   decodeTextBuffer,
+  decodeTextFromDataUrl,
   isPlainTextFileName
 } from '@doks/shared';
 import { yjsClient, agentStatus, connectionState } from '../../state/yjs-client.js';
@@ -1451,6 +1452,25 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       const matchesLegacyDoc = Boolean(
         (node.fileName || '').match(/\.(docx?|xlsx?|txt|md|csv|tsv|json|js|ts|py|html|css|pdf|rtf|odt|ods)$/i)
       );
+      const isPlainTextDoc = isPlainTextFileName(node.fileName);
+
+      // 1. Instant local recovery from inline Yjs fileDataUrl (survives Render ephemeral disk wipes!)
+      if (!node.extractedText && isPlainTextDoc && node.fileDataUrl) {
+        const recovered = decodeTextFromDataUrl(node.fileDataUrl);
+        if (recovered && recovered.length > 0) {
+          const map = yNodes.get(node.id);
+          if (map && !map.get('extractedText')) {
+            boardDoc.transact(() => {
+              map.set('extractedText', recovered);
+              if (map.get('showPreview') === undefined) {
+                map.set('showPreview', true);
+              }
+            }, CANVAS_UNDO_ORIGIN);
+          }
+          continue;
+        }
+      }
+
       if (
         node.fileHash &&
         !node.extractedText &&
@@ -1458,11 +1478,28 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         (matchesLegacyDoc || isExtractableDocumentFile(node.fileName))
       ) {
         const targetHash = node.fileHash;
+        const targetFileName = node.fileName || '';
+        const targetNodeId = node.id;
         fetchedContentHashesRef.current.add(targetHash);
-        api.fetch(`/api/attachments/${targetHash}/content`)
+        const contentUrl = `/api/attachments/${targetHash}/content${targetFileName ? `?name=${encodeURIComponent(targetFileName)}` : ''}`;
+        api.fetch(contentUrl)
           .then((res) => (res.ok ? res.json() : null))
-          .then((data) => {
-            if (data?.extractedText) {
+          .then(async (data) => {
+            let resolvedText = typeof data?.extractedText === 'string' ? data.extractedText : '';
+            // 2. Fallback: fetch raw attachment bytes and decode text client-side if /content missed or returned empty
+            if (!resolvedText && isPlainTextDoc) {
+              try {
+                const rawRes = await api.fetch(`/api/attachments/${targetHash}`);
+                if (rawRes.ok) {
+                  const rawBuf = await rawRes.arrayBuffer();
+                  if (rawBuf.byteLength > 0) {
+                    resolvedText = decodeTextBuffer(rawBuf);
+                  }
+                }
+              } catch {}
+            }
+            if (resolvedText) {
+              data = { ...(data || {}), extractedText: resolvedText };
               const map = yNodes.get(node.id);
               if (map && !map.get('extractedText')) {
                 boardDoc.transact(() => {
@@ -1638,10 +1675,10 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
   );
 
   const onUploadAndCreateMediaCard = useCallback(
-    async (file: File, x: number, y: number, previewUrl?: string) => {
-      await handleUploadFileToBoard(file, x, y);
+    async (file: File, x: number, y: number, _previewUrl?: string) => {
+      await handleUploadFileToBoardRef.current(file, x, y);
     },
-    [viewport]
+    []
   );
 
   const { dropGhost, handleDragOver, handleDragLeave, handleDrop } = useCanvasDropZone({
@@ -3191,15 +3228,23 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
   const handleUploadFileToBoard = async (file: File, x: number, y: number) => {
     try {
       const buffer = await file.arrayBuffer();
+      const rawBytes = new Uint8Array(buffer);
       const fileName = file.name || 'document.bin';
       const fileType = file.type || '';
+      const preCheckPlainText =
+        !fileType.startsWith('image/') &&
+        !fileType.includes('pdf') &&
+        !fileName.toLowerCase().endsWith('.pdf') &&
+        isPlainTextFileName(fileName, fileType);
+      // Decode text locally BEFORE sending buffer to fetch so detached/consumed buffers can never yield empty text
+      const localDecodedText = preCheckPlainText ? decodeTextBuffer(rawBytes) : undefined;
       const res = await api.fetch(`/api/attachments?scope=${encodeURIComponent(effectiveScope)}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/octet-stream',
           'x-file-name': encodeURIComponent(fileName)
         },
-        body: buffer
+        body: rawBytes
       });
       if (!res.ok) {
         showToast(`Failed to upload "${fileName}" (${res.status})`, 'error');
@@ -3211,11 +3256,11 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       const isImage = (data.mimeType || fileType || '').startsWith('image/') && !((data.mimeType || '').includes('svg'));
       const isPdf = (data.mimeType || '').includes('pdf') || fileName.toLowerCase().endsWith('.pdf');
       const isPlainTextDoc = !isImage && !isPdf && isPlainTextFileName(fileName, data.mimeType || fileType);
-      const localDecodedText = isPlainTextDoc ? decodeTextBuffer(buffer) : undefined;
+      const fallbackDecodedText = localDecodedText !== undefined ? localDecodedText : (isPlainTextDoc ? decodeTextBuffer(rawBytes) : undefined);
       const resolvedExtractedText =
         typeof data.extractedText === 'string' && data.extractedText.length > 0
           ? data.extractedText
-          : localDecodedText;
+          : fallbackDecodedText;
       const hasTextPreview = Boolean(resolvedExtractedText && resolvedExtractedText.length > 0);
 
       let fileDataUrl: string | undefined;
@@ -6759,11 +6804,21 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                       </div>
                     );
                   }
-                  const inferredMime = (node.fileDataUrl || '').startsWith('data:application/pdf') ? 'application/pdf' : undefined;
+                  const inferredMime = (node.fileDataUrl || '').startsWith('data:application/pdf')
+                    ? 'application/pdf'
+                    : (node.fileDataUrl || '').startsWith('data:text/')
+                      ? 'text/plain'
+                      : undefined;
                   const isPdf = (node.fileName || '').toLowerCase().endsWith('.pdf') || inferredMime === 'application/pdf';
+                  const effectiveExtractedText =
+                    node.extractedText && node.extractedText.length > 0
+                      ? node.extractedText
+                      : (!isPdf && isPlainTextFileName(node.fileName, inferredMime) && node.fileDataUrl
+                          ? decodeTextFromDataUrl(node.fileDataUrl)
+                          : '');
                   const docSheetLayout = computeDocSheetLayout(node.w);
-                  const parsedWorkbook = parseWorkbookFromExtractedText(node.extractedText);
-                  const docKind = classifyDocumentKind(node.fileName, inferredMime, node.extractedText);
+                  const parsedWorkbook = parseWorkbookFromExtractedText(effectiveExtractedText || undefined);
+                  const docKind = classifyDocumentKind(node.fileName, inferredMime, effectiveExtractedText || undefined);
                   const fileExtBadge = getFileExtension(node.fileName).toUpperCase();
                   const pdfPrimaryUrl = resolvePdfSourceUrl(node.fileDataUrl, node.fileHash);
                   const pdfFallbackDataUrl = getSafeAttachmentUrl(node.fileDataUrl, node.fileHash);
@@ -6772,7 +6827,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                   const convertToNote = (e: MouseEvent) => {
                     e.stopPropagation();
                     const noteTitle = (node.fileName || node.text || t('canvas.document')).replace(/\.[^/.]+$/, '');
-                    const noteContent = node.extractedText || `# ${noteTitle}\n\n`;
+                    const noteContent = effectiveExtractedText || `# ${noteTitle}\n\n`;
                     const noteId = createNote(noteTitle, null, {
                       scope: effectiveScope,
                       shouldOpenTab: false,
@@ -6862,7 +6917,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                               <span>{isEditingGrid[node.id] ? 'Done' : t('notes.edit')}</span>
                             </button>
                           ) : (
-                            node.extractedText && !isPdf && (
+                            effectiveExtractedText && !isPdf && (
                               <button
                                 type="button"
                                 class="node-file-btn"
@@ -7298,7 +7353,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                             );
                           }
 
-                          const hasText = Boolean(node.extractedText && node.extractedText.trim().length > 0);
+                          const hasText = Boolean(effectiveExtractedText && effectiveExtractedText.trim().length > 0);
                           const isStillExtracting = Boolean(
                             !hasText &&
                             node.fileHash &&
@@ -7335,7 +7390,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                           }
 
                           if (docKind === 'code' && hasText) {
-                            const codeLines = (node.extractedText || '').replace(/\r\n/g, '\n').split('\n');
+                            const codeLines = (effectiveExtractedText || '').replace(/\r\n/g, '\n').split('\n');
                             return (
                               <div
                                 class="node-code-doc-container scrollable-card-content"
@@ -7379,7 +7434,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                                     color: hasText ? undefined : '#64748b'
                                   }}
                                 >
-                                  {hasText ? node.extractedText : '(Empty text file)'}
+                                  {hasText ? effectiveExtractedText : '(Empty text file)'}
                                 </pre>
                               </div>
                             );
@@ -7403,7 +7458,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                                   padding: `${docSheetLayout.padY}px ${docSheetLayout.padX}px`
                                 }}
                               >
-                                <MarkdownPreview content={node.extractedText || t('canvas.extracting_doc')} />
+                                <MarkdownPreview content={effectiveExtractedText || t('canvas.extracting_doc')} />
                               </div>
                             </div>
                           );

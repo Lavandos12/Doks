@@ -39,7 +39,8 @@ import {
 } from '@doks/shared';
 import { DocManager } from '../storage/doc-manager.js';
 import { PeerService } from '../peer/peer-service.js';
-import { AttachmentManager } from '../storage/attachments.js';
+import { AttachmentManager, type AttachmentInfo } from '../storage/attachments.js';
+import type { S3Storage } from '../storage/s3-storage.js';
 import { extractTextFromDocxBuffer } from '../storage/docx-extractor.js';
 import {
   extractTextFromXlsx,
@@ -126,6 +127,7 @@ export interface HttpServerOptions {
   peerService: PeerService;
   snapshotManager?: any;
   attachmentManager?: AttachmentManager;
+  s3Storage?: S3Storage;
   webDistPath?: string;
 }
 
@@ -138,6 +140,7 @@ export class AgentHttpServer {
   private peerService: PeerService;
   private snapshotManager?: any;
   private attachmentManager?: AttachmentManager;
+  private s3Storage?: S3Storage;
   private sessionToken: string;
   private peerSessionToken: string = generateSessionToken();
   private webDistPath: string;
@@ -150,6 +153,7 @@ export class AgentHttpServer {
     this.peerService = options.peerService;
     this.snapshotManager = options.snapshotManager;
     this.attachmentManager = options.attachmentManager;
+    this.s3Storage = options.s3Storage;
     const startupPassword = process.env.DOKS_PASSWORD || process.env.TEAM_PASSWORD || '';
     if (startupPassword) {
       const salt = this.config.teamKey || this.config.agentId || 'doks-default';
@@ -1483,6 +1487,11 @@ export class AgentHttpServer {
 
       const info = this.attachmentManager.saveAttachment(buffer, originalName);
 
+      // Persist non-solo attachment blobs to Supabase S3 / R2 so Render ephemeral disk wipes never lose files
+      if (scope !== 'solo' && this.s3Storage?.isConfigured()) {
+        void this.s3Storage.uploadFile(`blobs/${info.hash}`, info.filePath).catch(() => {});
+      }
+
       try {
         const indexDoc = this.docManager.getOrCreateDoc(getScopedIndexDocName(scope));
         const { attachments } = getIndexMaps(indexDoc);
@@ -1537,16 +1546,22 @@ export class AgentHttpServer {
         }
       }
 
-      const att = this.attachmentManager.getAttachment(hash);
+      const hintName = typeof (req.query as any)?.name === 'string' ? String((req.query as any).name).slice(0, 200) : undefined;
+      const att = await this.ensureAttachmentAvailable(hash, hintName);
       if (!att) {
         return reply.code(404).send({ error: 'Attachment not found' });
       }
+
+      const effectiveFileName =
+        hintName && (!att.fileName || att.fileName.endsWith('.bin') || att.fileName === att.hash)
+          ? hintName
+          : (att.fileName || hintName || '');
 
       let text = att.extractedText;
       if (!text && fs.existsSync(att.filePath)) {
         try {
           const buf = fs.readFileSync(att.filePath);
-          const lowerName = (att.fileName || '').toLowerCase();
+          const lowerName = effectiveFileName.toLowerCase();
           if (lowerName.endsWith('.docx') || lowerName.endsWith('.doc')) {
             text = extractTextFromDocxBuffer(buf);
           } else if (lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls')) {
@@ -1561,7 +1576,7 @@ export class AgentHttpServer {
             text = extractTextFromOdf(buf);
           } else if (lowerName.endsWith('.pdf') || att.mimeType === 'application/pdf') {
             text = extractTextFromPdfBuffer(buf);
-          } else if (isPlainTextFileName(att.fileName, att.mimeType)) {
+          } else if (isPlainTextFileName(effectiveFileName, att.mimeType)) {
             text = decodeTextBuffer(buf);
           }
           if (text) {
@@ -1572,8 +1587,8 @@ export class AgentHttpServer {
 
       return {
         id: att.hash,
-        originalName: att.fileName,
-        fileName: att.fileName,
+        originalName: effectiveFileName || att.fileName,
+        fileName: effectiveFileName || att.fileName,
         mimeType: att.mimeType,
         size: att.size,
         extractedText: text || ''
@@ -1608,7 +1623,7 @@ export class AgentHttpServer {
         }
       }
 
-      let att = this.attachmentManager.getAttachment(hash);
+      let att = await this.ensureAttachmentAvailable(hash);
       if (!att || !fs.existsSync(att.filePath)) {
         // Multi-User P2P Attachment Auto-Fetch on Cache Miss
         const originQuery = (req.query as { origin?: string })?.origin;
@@ -2330,6 +2345,43 @@ export class AgentHttpServer {
         return reply.sendFile('index.html');
       });
     }
+  }
+
+  private async ensureAttachmentAvailable(hash: string, hintFileName?: string): Promise<AttachmentInfo | null> {
+    if (!this.attachmentManager) return null;
+    let att = this.attachmentManager.getAttachment(hash);
+    if (att && fs.existsSync(att.filePath)) {
+      return att;
+    }
+    if (!this.s3Storage?.isConfigured()) {
+      return att;
+    }
+
+    const tempPath = path.join(os.tmpdir(), `doks-s3-blob-${hash}-${Date.now()}`);
+    try {
+      const ok = await this.s3Storage.downloadFile(`blobs/${hash}`, tempPath);
+      if (ok && fs.existsSync(tempPath)) {
+        const buf = fs.readFileSync(tempPath);
+        const computedHash = crypto.createHash('sha256').update(buf).digest('hex');
+        if (computedHash === hash) {
+          const teamIndex = this.docManager.getDoc(getScopedIndexDocName('team'));
+          const soloIndex = this.docManager.getDoc(getScopedIndexDocName('solo'));
+          const indexedMeta =
+            (teamIndex ? getIndexMaps(teamIndex).attachments.get(hash) : undefined) ||
+            (soloIndex ? getIndexMaps(soloIndex).attachments.get(hash) : undefined);
+          const resolvedName = hintFileName || indexedMeta?.name || `${hash.slice(0, 8)}.bin`;
+          this.attachmentManager.saveAttachment(buf, resolvedName);
+          att = this.attachmentManager.getAttachment(hash);
+        }
+      }
+    } catch (err) {
+      console.error('[HttpServer] S3 attachment restore failed:', err);
+    } finally {
+      try {
+        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+      } catch {}
+    }
+    return att;
   }
 
   public async start(): Promise<void> {

@@ -44,7 +44,8 @@ export class Agent {
       docManager: this.docManager,
       peerService: this.peerService,
       snapshotManager: this.snapshotManager,
-      attachmentManager: this.attachmentManager
+      attachmentManager: this.attachmentManager,
+      s3Storage: this.r2Storage
     });
 
     // Proactive memory governor for cloud deployments (Render 512MB threshold)

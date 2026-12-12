@@ -91,3 +91,43 @@ export function isPlainTextFileName(fileName?: string, mimeType?: string): boole
   }
   return false;
 }
+
+/**
+ * Recovers decoded text directly from an inline `data:...;base64,...` or plain `data:...,...` URL.
+ * Ensures existing `.txt` / code cards embedded in Yjs snapshots still render their text even if
+ * the server's ephemeral disk (e.g. Render free tier) was wiped between redeploys.
+ */
+export function decodeTextFromDataUrl(dataUrl?: string): string {
+  if (!dataUrl || typeof dataUrl !== 'string') return '';
+  const trimmed = dataUrl.trim();
+  if (!trimmed.startsWith('data:')) return '';
+  const commaIdx = trimmed.indexOf(',');
+  if (commaIdx === -1) return '';
+  const meta = trimmed.slice(5, commaIdx).toLowerCase();
+  const payload = trimmed.slice(commaIdx + 1);
+  if (!payload) return '';
+
+  try {
+    if (meta.includes(';base64')) {
+      const cleanB64 = payload.replace(/\s+/g, '');
+      if (!cleanB64) return '';
+      if (typeof atob === 'function') {
+        const binary = atob(cleanB64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        return decodeTextBuffer(bytes);
+      }
+      const NodeBuffer = (globalThis as any).Buffer;
+      if (NodeBuffer && typeof NodeBuffer.from === 'function') {
+        const buf = NodeBuffer.from(cleanB64, 'base64');
+        return decodeTextBuffer(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+      }
+      return '';
+    }
+    return normalizeDecodedText(decodeURIComponent(payload));
+  } catch {
+    return '';
+  }
+}
