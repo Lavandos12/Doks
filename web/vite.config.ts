@@ -46,11 +46,13 @@ export default defineConfig({
   resolve: {
     alias: {
       '@doks/shared': path.resolve(__dirname, '../shared/src/index.ts')
-    }
+    },
+    dedupe: ['yjs', 'lib0', 'preact', '@preact/signals']
   },
   build: {
     target: ['es2020', 'safari15'],
     cssTarget: ['safari15'],
+    modulePreload: false,
     outDir: 'dist',
     emptyOutDir: true,
     rollupOptions: {

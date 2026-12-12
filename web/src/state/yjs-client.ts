@@ -34,9 +34,19 @@ export class YjsClient {
   private reconnectTimer?: number;
   private statusPollTimer?: number;
   private pingInterval?: number;
+  private lastWsActivityAt = 0;
   private currentScope: WorkspaceScope = 'team';
   private authBlocked = false;
   private fetchStatusNow?: () => Promise<void>;
+  private tracedMilestones = new Set<string>();
+
+  private traceOnce(stage: string, detail?: string): void {
+    if (this.tracedMilestones.has(stage)) return;
+    this.tracedMilestones.add(stage);
+    if (typeof window !== 'undefined' && typeof (window as any).__DOKS_TRACE__ === 'function') {
+      (window as any).__DOKS_TRACE__(stage, detail);
+    }
+  }
 
   constructor() {
     const saved = safeGetLocal('doks_scope') as WorkspaceScope | null;
@@ -94,7 +104,9 @@ export class YjsClient {
         return;
       }
       try {
+        this.traceOnce('09_api_start');
         const data = await api.getStatus();
+        this.traceOnce('09_api_ok', `auth=${data.authenticated ? 1 : 0},pwd=${data.passwordRequired ? 1 : 0}`);
         statusError.value = null;
         const wasBlocked = this.authBlocked;
         this.authBlocked = Boolean(data.passwordRequired && !data.authenticated);
@@ -108,6 +120,7 @@ export class YjsClient {
         }
         scheduleNext(steadyPollMs);
       } catch (err: any) {
+        this.traceOnce('09_api_err', err?.message || 'status_failed');
         if (agentStatus.value === null) {
           statusError.value = err?.message || 'Unable to connect to Doks server';
           scheduleNext(2500);
@@ -181,15 +194,25 @@ export class YjsClient {
         return;
       }
       const wsUrl = api.getWsUrl(this.currentScope);
+      this.traceOnce('10_ws_init', wsUrl.split('?')[0]);
 
       this.socket = new WebSocket(wsUrl);
 
       this.socket.onopen = () => {
         this.isConnected = true;
+        this.lastWsActivityAt = Date.now();
         connectionState.value = 'connected';
+        this.traceOnce('10_ws_open');
         if (this.pingInterval) clearInterval(this.pingInterval);
         this.pingInterval = window.setInterval(() => {
           if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+            // Detect half-open iOS Safari cellular/NAT sockets if 2+ pings go unanswered (>35s silence)
+            if (this.lastWsActivityAt > 0 && Date.now() - this.lastWsActivityAt > 35000) {
+              try {
+                this.socket.close();
+              } catch {}
+              return;
+            }
             this.socket.send(JSON.stringify({ type: 'ping' }));
           }
         }, 15000);
@@ -200,8 +223,12 @@ export class YjsClient {
       };
 
       this.socket.onmessage = (event) => {
+        this.lastWsActivityAt = Date.now();
         try {
           const msg = decodeMessage(event.data);
+          if (msg.type === 'pong') {
+            return;
+          }
           if (msg.type === 'sync') {
             const doc = this.getOrCreateDoc(msg.docName);
             const data = base64ToUint8Array(msg.data);
@@ -209,6 +236,7 @@ export class YjsClient {
             const encoder = encoding.createEncoder();
 
             syncProtocol.readSyncMessage(decoder, encoder, doc, 'agent');
+            this.traceOnce('11_yjs_synced', `${msg.docName}:${data.byteLength}b`);
 
             if (encoding.length(encoder) > 0) {
               this.sendSync(msg.docName, encoding.toUint8Array(encoder));
@@ -223,9 +251,10 @@ export class YjsClient {
         }
       };
 
-      this.socket.onclose = () => {
+      this.socket.onclose = (ev) => {
         this.isConnected = false;
         connectionState.value = 'disconnected';
+        this.traceOnce('10_ws_close', `code=${ev?.code || 0}`);
         if (this.pingInterval) {
           clearInterval(this.pingInterval);
           this.pingInterval = undefined;
@@ -234,6 +263,7 @@ export class YjsClient {
       };
 
       this.socket.onerror = () => {
+        this.traceOnce('10_ws_err');
         // Error triggers onclose
       };
     } catch (err) {

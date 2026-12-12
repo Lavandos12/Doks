@@ -169,6 +169,7 @@ export class AgentHttpServer {
 
     this.fastify = Fastify({
       logger: false,
+      trustProxy: true,
       ignoreTrailingSlash: true,
       bodyLimit: 10 * 1024 * 1024
     });
@@ -179,7 +180,12 @@ export class AgentHttpServer {
 
   private setupPlugins(): void {
     this.fastify.register(fastifyCookie);
-    this.fastify.register(fastifyWebsocket);
+    this.fastify.register(fastifyWebsocket, {
+      options: {
+        perMessageDeflate: false,
+        maxPayload: 32 * 1024 * 1024
+      }
+    });
 
     // Universal buffer parsers for all attachments (Office, Word, PDF, media, binary)
     this.fastify.addContentTypeParser('*', { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
@@ -196,10 +202,12 @@ export class AgentHttpServer {
               reply.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
               reply.setHeader('Pragma', 'no-cache');
               reply.setHeader('Expires', '0');
+              reply.setHeader('Vary', 'Accept-Encoding');
             } else {
               reply.header('Cache-Control', 'no-cache, no-store, must-revalidate');
               reply.header('Pragma', 'no-cache');
               reply.header('Expires', '0');
+              reply.header('Vary', 'Accept-Encoding');
             }
           } else if (normalized.includes('/assets/')) {
             if (typeof reply.setHeader === 'function') {
@@ -223,6 +231,7 @@ export class AgentHttpServer {
         reply.header('Cache-Control', 'no-cache, no-store, must-revalidate');
         reply.header('Pragma', 'no-cache');
         reply.header('Expires', '0');
+        reply.header('Vary', 'Accept-Encoding');
         return reply.sendFile('index.html');
       } else {
         return reply.type('text/html').send('<!doctype html><html><body><h1>Doks</h1></body></html>');
@@ -234,10 +243,39 @@ export class AgentHttpServer {
         reply.header('Cache-Control', 'no-cache, no-store, must-revalidate');
         reply.header('Pragma', 'no-cache');
         reply.header('Expires', '0');
+        reply.header('Vary', 'Accept-Encoding');
         return reply.sendFile('index.html');
       } else {
         return reply.type('text/html').send('<!doctype html><html><body><h1>Doks</h1></body></html>');
       }
+    });
+
+    // Hard cache & client-storage recovery route for iOS Safari / WKWebView
+    this.fastify.get('/reset', async (_req, reply) => {
+      reply.header('Clear-Site-Data', '"cache", "storage"');
+      reply.header('Cache-Control', 'no-cache, no-store, must-revalidate, max-age=0');
+      reply.header('Pragma', 'no-cache');
+      reply.header('Expires', '0');
+      reply.header('Vary', 'Accept-Encoding');
+      const html =
+        '<!doctype html><html lang="en"><head><meta charset="UTF-8" />' +
+        '<meta name="viewport" content="width=device-width,initial-scale=1" />' +
+        '<title>Resetting Doks...</title></head>' +
+        '<body style="margin:0;background:#090a0f;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;text-align:center;">' +
+        '<div><div style="font-size:16px;font-weight:600;margin-bottom:8px;">Clearing browser cache...</div>' +
+        '<div style="font-size:13px;color:#94a3b8;margin-bottom:14px;">Redirecting to fresh Doks build.</div>' +
+        '<a id="go" href="/?_r=1" style="color:#a5b4fc;font-size:13px;">Open Doks now</a></div>' +
+        '<script>(function(){' +
+        'var go=function(){location.replace("/?_r="+Date.now());};' +
+        'var tasks=[];' +
+        'try{if(window.localStorage)window.localStorage.clear();}catch(e){}' +
+        'try{if(window.sessionStorage)window.sessionStorage.clear();}catch(e){}' +
+        'try{if(window.indexedDB){tasks.push(new Promise(function(res){var r=window.indexedDB.deleteDatabase("doks_client_cache");r.onsuccess=r.onerror=r.onblocked=function(){res();};setTimeout(res,800);}));}}catch(e){}' +
+        'try{if(window.caches&&caches.keys){tasks.push(caches.keys().then(function(ks){return Promise.all(ks.map(function(k){return caches.delete(k);}));}).catch(function(){}));}}catch(e){}' +
+        'try{if(navigator.serviceWorker&&navigator.serviceWorker.getRegistrations){tasks.push(navigator.serviceWorker.getRegistrations().then(function(rs){return Promise.all(rs.map(function(r){return r.unregister();}));}).catch(function(){}));}}catch(e){}' +
+        'if(typeof Promise!=="undefined"&&tasks.length){Promise.all(tasks).then(go,go);setTimeout(go,1500);}else{setTimeout(go,150);}' +
+        '})();</script></body></html>';
+      return reply.type('text/html; charset=utf-8').send(html);
     });
 
     // Global security headers on all responses
@@ -277,21 +315,24 @@ export class AgentHttpServer {
 
       const rawUrlPath = req.url.split('?')[0];
       const isStaticPublicGet =
-        (req.method === 'GET' || req.method === 'HEAD') &&
-        (rawUrlPath === '/' ||
-          rawUrlPath.startsWith('/b/') ||
-          rawUrlPath.startsWith('/assets/') ||
-          rawUrlPath === '/favicon.svg');
+        ((req.method === 'GET' || req.method === 'HEAD') &&
+          (rawUrlPath === '/' ||
+            rawUrlPath === '/reset' ||
+            rawUrlPath === '/api/diag.gif' ||
+            rawUrlPath.startsWith('/b/') ||
+            rawUrlPath.startsWith('/assets/') ||
+            rawUrlPath === '/favicon.svg')) ||
+        (req.method === 'POST' && rawUrlPath === '/api/diag');
 
       // Cross-Origin check (1.2)
       // Note: iOS WebKit / WKWebView (Safari, Chrome iOS, Google App) can emit `Origin: null`
       // on same-origin module/static GET requests in sandboxed/in-app contexts. Allow opaque
-      // `Origin: null` strictly for read-only public static asset fetches while enforcing full
-      // Origin validation on all API, WebSocket, and mutating requests.
+      // `Origin: null` strictly for read-only public static asset fetches and boot diagnostics
+      // while enforcing full Origin validation on all API, WebSocket, and mutating requests.
       const origin = req.headers.origin;
       if (origin) {
         if (origin === 'null' && isStaticPublicGet) {
-          // Safe read-only static asset fetch from iOS WKWebView opaque origin
+          // Safe read-only static asset fetch or boot diagnostic beacon from iOS WKWebView opaque origin
         } else {
           try {
             const originUrl = new URL(origin);
@@ -361,18 +402,25 @@ export class AgentHttpServer {
       const isHost = !isViewer && (this.isHostSession(req) || isLoopback);
 
       // Public bootstrap routes accessible without prior cookies:
-      // Static UI (/ and /b/), network status, auth login, and on remote/cloud (/api/status, /api/network-status)
+      // Static UI (/ and /b/), /reset, pre-auth boot diagnostics, network status, auth login
       const isPublicBootstrapRoute =
         urlPath === '/' ||
+        urlPath === '/reset' ||
         urlPath.startsWith('/b/') ||
         urlPath === '/api/status' ||
         urlPath === '/api/auth/login' ||
         urlPath === '/api/network-status' ||
         urlPath === '/api/network' ||
+        urlPath === '/api/diag' ||
+        urlPath === '/api/diag.gif' ||
         urlPath.startsWith('/assets/') ||
         urlPath === '/favicon.svg';
 
-      const isImmutableStaticAsset = urlPath.startsWith('/assets/') || urlPath === '/favicon.svg';
+      const isImmutableStaticAsset =
+        urlPath.startsWith('/assets/') ||
+        urlPath === '/favicon.svg' ||
+        urlPath === '/api/diag' ||
+        urlPath === '/api/diag.gif';
 
       // Auto-issue session cookie on document/API visits (skip immutable static assets so iOS Safari caches them cleanly)
       if (!isViewer && !isImmutableStaticAsset && !req.cookies?.doks_session && !req.cookies?.doks_peer) {
@@ -385,8 +433,8 @@ export class AgentHttpServer {
 
       // If client is in Bridge Viewer Mode:
       if (isViewer) {
-        // Enforce STRICT Read-Only on bridge viewer: reject any state mutation
-        if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+        // Enforce STRICT Read-Only on bridge viewer: reject any state mutation (allow pre-boot diagnostic beacon)
+        if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS' && urlPath !== '/api/diag') {
           reply.code(403).send({ error: 'Read-Only Bridge Mode' });
           return;
         }
@@ -682,6 +730,59 @@ export class AgentHttpServer {
   }
 
   private setupRoutes(): void {
+    const sanitizeDiagField = (val: unknown, maxLen: number): string =>
+      String(val ?? '')
+        .replace(/[\r\n\t]+/g, ' ')
+        .slice(0, maxLen);
+
+    const TRANSPARENT_1X1_GIF = Buffer.from(
+      'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
+      'base64'
+    );
+
+    // Lightweight iOS/mobile boot telemetry beacon -> visible in Render logs (`[IOS_DIAG]`)
+    this.fastify.post('/api/diag', async (req, reply) => {
+      try {
+        let parsed: any = req.body;
+        if (Buffer.isBuffer(parsed)) {
+          const rawStr = parsed.toString('utf8', 0, Math.min(parsed.length, 1024));
+          try {
+            parsed = JSON.parse(rawStr);
+          } catch {
+            parsed = { raw: rawStr };
+          }
+        } else if (typeof parsed === 'string') {
+          try {
+            parsed = JSON.parse(parsed.slice(0, 1024));
+          } catch {
+            parsed = { raw: parsed.slice(0, 200) };
+          }
+        }
+        const stage = sanitizeDiagField(parsed?.s || 'unknown', 48);
+        const ms = Number.isFinite(Number(parsed?.t)) ? Math.max(0, Math.round(Number(parsed.t))) : 0;
+        const extra = sanitizeDiagField(parsed?.e || parsed?.raw || '', 260);
+        const reqPath = sanitizeDiagField(parsed?.p || '/', 100);
+        const ua = sanitizeDiagField(parsed?.ua || req.headers['user-agent'] || '', 140);
+        console.log(`[IOS_DIAG] +${ms}ms stage=${stage} path=${reqPath} ip=${req.ip || '-'} detail=${extra || '-'} ua=${ua}`);
+      } catch {}
+      reply.header('Cache-Control', 'no-store');
+      return reply.code(204).send();
+    });
+
+    // Zero-JS/fetch fallback pixel beacon for iOS WKWebView diagnostics
+    this.fastify.get('/api/diag.gif', async (req, reply) => {
+      try {
+        const q = (req.query || {}) as Record<string, unknown>;
+        const stage = sanitizeDiagField(q.s || 'pixel', 48);
+        const ms = Number.isFinite(Number(q.t)) ? Math.max(0, Math.round(Number(q.t))) : 0;
+        const extra = sanitizeDiagField(q.e || '', 160);
+        const ua = sanitizeDiagField(req.headers['user-agent'] || '', 140);
+        console.log(`[IOS_DIAG] +${ms}ms stage=${stage} ip=${req.ip || '-'} detail=${extra || '-'} ua=${ua}`);
+      } catch {}
+      reply.header('Cache-Control', 'no-store');
+      return reply.type('image/gif').send(TRANSPARENT_1X1_GIF);
+    });
+
     // POST /api/auth/login: Team password authentication with constant-time check & rate limiting (1.4)
     this.fastify.post('/api/auth/login', async (req, reply) => {
       const rateLimit = this.checkLoginRateLimit(req);
@@ -2206,13 +2307,26 @@ export class AgentHttpServer {
     if (fs.existsSync(this.webDistPath)) {
       this.fastify.setNotFoundHandler((req, reply) => {
         const url = req.raw.url || '';
-        if (isScannerProbe(url) || url.startsWith('/api')) {
+        const rawPath = url.split('?')[0];
+        if (isScannerProbe(url) || rawPath.startsWith('/api')) {
           reply.code(404).send({ error: 'Not found' });
+          return;
+        }
+        // CRITICAL for iOS Safari + X-Content-Type-Options: nosniff:
+        // Never serve index.html for missing JS/CSS/media assets after a Render redeploy;
+        // return 404 text/plain so the client error handler triggers a clean one-shot reload.
+        if (
+          rawPath.startsWith('/assets/') ||
+          /\.(?:js|mjs|css|map|wasm|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|otf|json)$/i.test(rawPath)
+        ) {
+          reply.header('Cache-Control', 'no-store');
+          reply.code(404).type('text/plain; charset=utf-8').send('Asset not found');
           return;
         }
         reply.header('Cache-Control', 'no-cache, no-store, must-revalidate');
         reply.header('Pragma', 'no-cache');
         reply.header('Expires', '0');
+        reply.header('Vary', 'Accept-Encoding');
         return reply.sendFile('index.html');
       });
     }

@@ -5,16 +5,29 @@ const DB_NAME = 'doks_client_cache';
 const STORE_NAME = 'yjs_docs';
 
 let sharedDbPromise: Promise<IDBDatabase> | null = null;
+let idbTraceSent = false;
+
+function traceIdb(stage: string, detail?: string): void {
+  if (typeof window !== 'undefined' && typeof (window as any).__DOKS_TRACE__ === 'function') {
+    (window as any).__DOKS_TRACE__(stage, detail);
+  }
+}
 
 function openDatabase(): Promise<IDBDatabase> {
   if (sharedDbPromise) return sharedDbPromise;
+  const shouldTrace = !idbTraceSent;
+  idbTraceSent = true;
+  if (shouldTrace) traceIdb('08_idb_start');
+
   sharedDbPromise = new Promise((resolve, reject) => {
     let settled = false;
-    const finishError = (err: unknown) => {
+    const finishError = (err: unknown, traceStage = '08_idb_err') => {
       if (settled) return;
       settled = true;
       sharedDbPromise = null;
-      reject(err instanceof Error ? err : new Error(String(err || 'IndexedDB error')));
+      const errObj = err instanceof Error ? err : new Error(String(err || 'IndexedDB error'));
+      if (shouldTrace) traceIdb(traceStage, errObj.message);
+      reject(errObj);
     };
 
     try {
@@ -22,8 +35,8 @@ function openDatabase(): Promise<IDBDatabase> {
         return finishError(new Error('IndexedDB not supported in this environment'));
       }
       const timeout = window.setTimeout(() => {
-        finishError(new Error('IndexedDB open timed out'));
-      }, 3000);
+        finishError(new Error('IndexedDB open timed out'), '08_idb_timeout');
+      }, 2000);
 
       const req = window.indexedDB.open(DB_NAME, 1);
       req.onupgradeneeded = () => {
@@ -45,6 +58,7 @@ function openDatabase(): Promise<IDBDatabase> {
         db.onclose = () => {
           sharedDbPromise = null;
         };
+        if (shouldTrace) traceIdb('08_idb_ok');
         resolve(db);
       };
       req.onerror = () => {
@@ -53,7 +67,7 @@ function openDatabase(): Promise<IDBDatabase> {
       };
       req.onblocked = () => {
         window.clearTimeout(timeout);
-        finishError(new Error('IndexedDB open blocked'));
+        finishError(new Error('IndexedDB open blocked'), '08_idb_blocked');
       };
     } catch (err) {
       finishError(err);

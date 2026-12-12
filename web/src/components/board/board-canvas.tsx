@@ -557,6 +557,19 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
   const hasUserNavigatedRef = useRef<boolean>(false);
   const hasInitialCenteredRef = useRef<boolean>(false);
 
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof (window as any).__DOKS_TRACE__ !== 'function') return;
+    if ((window as any).__DOKS_FIRST_PAINT_SENT__) return;
+    const rafId = window.requestAnimationFrame(() => {
+      if ((window as any).__DOKS_FIRST_PAINT_SENT__) return;
+      (window as any).__DOKS_FIRST_PAINT_SENT__ = true;
+      const rect = containerRef.current?.getBoundingClientRect();
+      const dim = rect ? `${Math.round(rect.width)}x${Math.round(rect.height)}` : 'none';
+      (window as any).__DOKS_TRACE__('12_first_paint', `board=${boardId},rect=${dim}`);
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [boardId]);
+
   // Viewport state: automatically position on existing content if available
   const [viewport, setViewport] = useState<ViewportCoord>(() => {
     const initialActiveNodes: BoardNodeData[] = [];

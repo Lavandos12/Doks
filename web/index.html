@@ -15,72 +15,145 @@
     <style>@keyframes doksSpin{to{transform:rotate(360deg)}}</style>
     <script>
       (function () {
-        // 1. Synchronous ES5 pre-module polyfills for iOS Safari / Chrome iOS / WKWebView
-        try {
-          if (typeof Object.hasOwn !== 'function') {
-            Object.hasOwn = function (obj, prop) {
-              return Object.prototype.hasOwnProperty.call(Object(obj), prop);
-            };
-          }
-          if (typeof Array.prototype.at !== 'function') {
-            Object.defineProperty(Array.prototype, 'at', {
-              configurable: true,
-              writable: true,
-              value: function (n) {
-                n = Math.trunc(n) || 0;
-                if (n < 0) n += this.length;
-                if (n < 0 || n >= this.length) return undefined;
-                return this[n];
+        // Script #1: Early ES5 boot tracer, error capture (capture: true), bfcache guard & recovery UI.
+        // Strictly runs BEFORE any polyfills or ESM bundles so iOS WebKit failures are never silent.
+        var t0 = Date.now();
+        var ua = (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : '';
+        var search = (typeof location !== 'undefined' && location.search) ? location.search : '';
+        var isDiag = search.indexOf('diag=1') !== -1;
+        var isIOS = /iPhone|iPad|iPod|CriOS|FxiOS|EdgiOS/i.test(ua);
+
+        window.__DOKS_BOOTED__ = false;
+        window.__DOKS_BOOT_LOG__ = [];
+        var diagBody = null;
+
+        function ensureDiagPanel() {
+          if (!isDiag || diagBody) return diagBody;
+          var mount = function () {
+            if (!isDiag || diagBody) return;
+            var host = document.body || document.documentElement;
+            if (!host) return;
+            var panel = document.getElementById('__doks_diag__');
+            if (!panel) {
+              panel = document.createElement('div');
+              panel.id = '__doks_diag__';
+              panel.style.cssText = 'position:fixed;top:0;left:0;right:0;max-height:48vh;overflow-y:auto;-webkit-overflow-scrolling:touch;background:rgba(0,0,0,0.92);color:#4ade80;font:11px/1.38 ui-monospace,SFMono-Regular,Menlo,monospace;padding:8px 10px;z-index:2147483647;border-bottom:1px solid rgba(74,222,128,0.35);word-break:break-word;';
+              var bar = document.createElement('div');
+              bar.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;padding-bottom:4px;border-bottom:1px solid rgba(74,222,128,0.22);color:#e2e8f0;font-weight:600;';
+              var label = document.createElement('span');
+              label.textContent = 'Doks Boot Diagnostics';
+              var actions = document.createElement('span');
+              actions.style.cssText = 'display:inline-flex;gap:6px;';
+              var resetLink = document.createElement('button');
+              resetLink.type = 'button';
+              resetLink.textContent = 'Reset';
+              resetLink.style.cssText = 'padding:2px 7px;border-radius:4px;border:1px solid rgba(248,113,113,0.5);background:rgba(239,68,68,0.2);color:#fecaca;font:11px ui-monospace,monospace;';
+              resetLink.onclick = function () { location.href = '/reset'; };
+              var hideBtn = document.createElement('button');
+              hideBtn.type = 'button';
+              hideBtn.textContent = 'Hide';
+              hideBtn.style.cssText = 'padding:2px 7px;border-radius:4px;border:1px solid rgba(148,163,184,0.4);background:rgba(255,255,255,0.08);color:#e2e8f0;font:11px ui-monospace,monospace;';
+              hideBtn.onclick = function () { panel.style.display = 'none'; };
+              actions.appendChild(resetLink);
+              actions.appendChild(hideBtn);
+              bar.appendChild(label);
+              bar.appendChild(actions);
+              diagBody = document.createElement('pre');
+              diagBody.style.cssText = 'margin:0;white-space:pre-wrap;font:inherit;color:#4ade80;';
+              panel.appendChild(bar);
+              panel.appendChild(diagBody);
+              host.appendChild(panel);
+            }
+            if (diagBody && window.__DOKS_BOOT_LOG__.length) {
+              var lines = [];
+              for (var i = 0; i < window.__DOKS_BOOT_LOG__.length; i++) {
+                var item = window.__DOKS_BOOT_LOG__[i];
+                lines.push('+' + item.t + 'ms ' + item.s + (item.e ? ' | ' + item.e : ''));
               }
-            });
+              diagBody.textContent = lines.join('\n');
+            }
+          };
+          if (document.body) {
+            mount();
+          } else {
+            document.addEventListener('DOMContentLoaded', mount, { once: true });
           }
-          if (typeof String.prototype.replaceAll !== 'function') {
-            Object.defineProperty(String.prototype, 'replaceAll', {
-              configurable: true,
-              writable: true,
-              value: function (s, r) {
-                return s instanceof RegExp ? this.replace(s, r) : this.split(String(s)).join(String(r));
-              }
-            });
-          }
-          if (typeof Promise !== 'undefined' && typeof Promise.withResolvers !== 'function') {
-            Promise.withResolvers = function () {
-              var res, rej;
-              var p = new this(function (resolve, reject) { res = resolve; rej = reject; });
-              return { promise: p, resolve: res, reject: rej };
-            };
-          }
-          if (typeof crypto !== 'undefined' && typeof crypto.randomUUID !== 'function') {
-            var fallbackUuid = function () {
-              var b = new Uint8Array(16);
-              if (typeof crypto.getRandomValues === 'function') {
-                crypto.getRandomValues(b);
-              } else {
-                for (var i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
-              }
-              b[6] = (b[6] & 0x0f) | 0x40;
-              b[8] = (b[8] & 0x3f) | 0x80;
-              var h = '';
-              for (var j = 0; j < 16; j++) h += (b[j] < 16 ? '0' : '') + b[j].toString(16);
-              return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
-            };
-            try {
-              Object.defineProperty(crypto, 'randomUUID', { configurable: true, writable: true, value: fallbackUuid });
-            } catch (e) {
-              try { crypto.randomUUID = fallbackUuid; } catch (e2) {}
+          return diagBody;
+        }
+
+        function sendDiagBeacon(stage, extra) {
+          var isErrorStage = stage.indexOf('err_') === 0 || stage.indexOf('csp_') === 0 || stage === 'boot_timeout' || stage === 'chunk_retry';
+          if (!isDiag && !isErrorStage && !isIOS) return;
+          var payloadObj = {
+            t: Date.now() - t0,
+            s: String(stage || '').slice(0, 48),
+            e: extra ? String(extra).slice(0, 260) : '',
+            p: (typeof location !== 'undefined' && location.pathname) ? location.pathname.slice(0, 100) : '/',
+            ua: ua.slice(0, 140)
+          };
+          try {
+            var json = JSON.stringify(payloadObj);
+            if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+              try {
+                var blob = new Blob([json], { type: 'application/json' });
+                if (navigator.sendBeacon('/api/diag', blob)) return;
+              } catch (e1) {}
+            }
+            if (typeof fetch === 'function') {
+              try {
+                fetch('/api/diag', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: json,
+                  keepalive: true,
+                  credentials: 'same-origin'
+                }).catch(function () {});
+                return;
+              } catch (e2) {}
+            }
+            var img = new Image();
+            img.src = '/api/diag.gif?s=' + encodeURIComponent(payloadObj.s) + '&t=' + payloadObj.t + '&e=' + encodeURIComponent(payloadObj.e.slice(0, 120));
+          } catch (e3) {}
+        }
+
+        window.__DOKS_TRACE__ = function (stage, extra) {
+          var entry = {
+            t: Date.now() - t0,
+            s: String(stage || ''),
+            e: extra !== undefined && extra !== null ? String(extra).slice(0, 260) : ''
+          };
+          try {
+            if (window.__DOKS_BOOT_LOG__.length < 80) {
+              window.__DOKS_BOOT_LOG__.push(entry);
+            }
+          } catch (e) {}
+          if (isDiag) {
+            var body = ensureDiagPanel();
+            if (body) {
+              body.textContent += (body.textContent ? '\n' : '') + '+' + entry.t + 'ms ' + entry.s + (entry.e ? ' | ' + entry.e : '');
             }
           }
-          if (typeof window.structuredClone !== 'function') {
-            window.structuredClone = function (val) {
-              if (val === null || typeof val !== 'object') return val;
-              if (val instanceof Uint8Array) return new Uint8Array(val);
-              return JSON.parse(JSON.stringify(val));
-            };
-          }
-        } catch (e) {}
+          sendDiagBeacon(entry.s, entry.e);
+        };
 
-        // 2. Boot failure guard: never leave iOS Safari/Chrome stuck on a blank screen
-        window.__DOKS_BOOTED__ = false;
+        window.__DOKS_TRACE__('01_head', ua.slice(0, 100));
+
+        function tryOneShotChunkReload(reason) {
+          try {
+            var key = 'doks_chunk_retry_v1';
+            var already = window.sessionStorage && window.sessionStorage.getItem(key);
+            if (!already) {
+              if (window.sessionStorage) window.sessionStorage.setItem(key, String(Date.now()));
+              window.__DOKS_TRACE__('chunk_retry', reason);
+              var base = location.pathname + (location.search ? location.search.replace(/([?&])_r=\d+/g, '').replace(/[?&]$/, '') : '');
+              var sep = base.indexOf('?') === -1 ? '?' : '&';
+              location.replace(base + sep + '_r=' + Date.now() + (location.hash || ''));
+              return true;
+            }
+          } catch (e) {}
+          return false;
+        }
+
         window.__DOKS_SHOW_BOOT_ERROR__ = function (detail) {
           if (window.__DOKS_BOOTED__) return;
           var renderErr = function () {
@@ -90,7 +163,7 @@
             var safeDetail = String(detail || 'The application script did not finish loading.').slice(0, 280);
             root.innerHTML = '';
             var wrap = document.createElement('div');
-            wrap.style.cssText = 'position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;background:#090a0f;color:#e2e8f0;';
+            wrap.style.cssText = 'position:fixed;top:0;right:0;bottom:0;left:0;display:flex;align-items:center;justify-content:center;padding:24px;background:#090a0f;color:#e2e8f0;z-index:10000;';
             var card = document.createElement('div');
             card.style.cssText = 'width:100%;max-width:420px;padding:22px;border-radius:14px;background:#12151f;border:1px solid rgba(148,163,184,0.22);display:flex;flex-direction:column;gap:12px;';
             var title = document.createElement('div');
@@ -111,9 +184,7 @@
             resetBtn.textContent = 'Reset cache';
             resetBtn.style.cssText = 'padding:9px 14px;border-radius:8px;border:1px solid rgba(148,163,184,0.28);background:rgba(255,255,255,0.06);color:#e2e8f0;font-size:13px;cursor:pointer;';
             resetBtn.onclick = function () {
-              try { if (window.indexedDB) window.indexedDB.deleteDatabase('doks_client_cache'); } catch (e) {}
-              try { if (window.sessionStorage) window.sessionStorage.clear(); } catch (e) {}
-              window.location.reload();
+              window.location.href = '/reset';
             };
             row.appendChild(retryBtn);
             row.appendChild(resetBtn);
@@ -130,30 +201,205 @@
           }
         };
 
+        // Capture phase (true) catches failed <script>/<link> resource loads as well as runtime errors
         window.addEventListener('error', function (ev) {
+          var target = ev && ev.target;
+          var isResourceErr = target && target !== window && (target.tagName === 'SCRIPT' || target.tagName === 'LINK');
+          if (isResourceErr) {
+            var src = target.src || target.href || target.tagName;
+            window.__DOKS_TRACE__('err_res', target.tagName + ':' + src);
+            if (!window.__DOKS_BOOTED__) {
+              if (tryOneShotChunkReload(String(src))) return;
+              window.__DOKS_SHOW_BOOT_ERROR__('Failed to load resource: ' + String(src));
+            }
+            return;
+          }
+          var msg = (ev && (ev.message || (ev.error && ev.error.message))) || 'Script load error';
+          var loc = ev && ev.filename ? (' @ ' + ev.filename + ':' + (ev.lineno || 0)) : '';
+          window.__DOKS_TRACE__('err_js', msg + loc);
           if (!window.__DOKS_BOOTED__) {
-            var msg = (ev && (ev.message || (ev.error && ev.error.message))) || 'Script load error';
             window.__DOKS_SHOW_BOOT_ERROR__(msg);
           }
-        });
+        }, true);
+
         window.addEventListener('unhandledrejection', function (ev) {
+          var reason = ev && ev.reason;
+          var msg = (reason && (reason.message || String(reason))) || 'Startup error';
+          window.__DOKS_TRACE__('err_rej', msg);
+          if (/Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module/i.test(msg)) {
+            if (tryOneShotChunkReload(msg)) return;
+          }
           if (!window.__DOKS_BOOTED__) {
-            var reason = ev && ev.reason;
-            var msg = (reason && (reason.message || String(reason))) || 'Startup error';
             window.__DOKS_SHOW_BOOT_ERROR__(msg);
           }
         });
+
+        window.addEventListener('securitypolicyviolation', function (ev) {
+          window.__DOKS_TRACE__('csp_violation', (ev && ev.violatedDirective) + ':' + (ev && ev.blockedURI));
+        });
+
+        // iOS Safari bfcache guard: reload cleanly if restored into a stale/unbooted snapshot
+        window.addEventListener('pageshow', function (ev) {
+          if (ev && ev.persisted) {
+            var appEl = document.getElementById('app');
+            var emptyRoot = !appEl || appEl.childElementCount === 0;
+            window.__DOKS_TRACE__('bfcache_restore', 'booted=' + window.__DOKS_BOOTED__ + ',empty=' + emptyRoot);
+            if (!window.__DOKS_BOOTED__ || emptyRoot) {
+              var sep = location.search ? '&' : '?';
+              location.replace(location.pathname + location.search + sep + '_bf=' + Date.now() + (location.hash || ''));
+            }
+          }
+        });
+
+        document.addEventListener('DOMContentLoaded', function () {
+          window.__DOKS_TRACE__('03_dom_ready');
+          if (isDiag) ensureDiagPanel();
+        });
+
+        window.addEventListener('load', function () {
+          window.__DOKS_TRACE__('05_win_load', 'sheets=' + (document.styleSheets ? document.styleSheets.length : 0));
+        });
+
+        // Layout & geometry check for iOS / ?diag=1 (immediately reveals 0px CSS collapse if present)
+        if (isDiag || isIOS) {
+          window.setTimeout(function () {
+            try {
+              var appEl = document.getElementById('app');
+              var layoutEl = document.querySelector('.app-layout');
+              var appRect = appEl ? appEl.getBoundingClientRect() : null;
+              var layRect = layoutEl ? layoutEl.getBoundingClientRect() : null;
+              var summary =
+                'vw=' + window.innerWidth + 'x' + window.innerHeight +
+                ',app=' + (appRect ? Math.round(appRect.width) + 'x' + Math.round(appRect.height) : 'none') +
+                ',lay=' + (layRect ? Math.round(layRect.width) + 'x' + Math.round(layRect.height) : 'none') +
+                ',sheets=' + (document.styleSheets ? document.styleSheets.length : 0) +
+                ',booted=' + (window.__DOKS_BOOTED__ ? '1' : '0');
+              window.__DOKS_TRACE__('07_layout_check', summary);
+            } catch (e) {}
+          }, 4000);
+        }
+
         window.setTimeout(function () {
           if (!window.__DOKS_BOOTED__) {
-            window.__DOKS_SHOW_BOOT_ERROR__('Startup timed out while loading browser scripts. Tap Reload to try again.');
+            window.__DOKS_TRACE__('boot_timeout', '12s_unbooted');
+            window.__DOKS_SHOW_BOOT_ERROR__('Startup timed out while loading browser scripts. Tap Reload or Reset cache to try again.');
           }
         }, 12000);
+      })();
+    </script>
+    <script>
+      (function () {
+        // Script #2: Isolated ES5 pre-module polyfills for iOS Safari / Chrome iOS / WKWebView
+        try {
+          if (typeof Object.hasOwn !== 'function') {
+            Object.hasOwn = function (obj, prop) {
+              return Object.prototype.hasOwnProperty.call(Object(obj), prop);
+            };
+          }
+        } catch (e) {}
+
+        try {
+          if (typeof Array.prototype.at !== 'function') {
+            Object.defineProperty(Array.prototype, 'at', {
+              configurable: true,
+              writable: true,
+              value: function (n) {
+                n = Math.trunc(n) || 0;
+                if (n < 0) n += this.length;
+                if (n < 0 || n >= this.length) return undefined;
+                return this[n];
+              }
+            });
+          }
+        } catch (e) {}
+
+        try {
+          if (typeof String.prototype.replaceAll !== 'function') {
+            Object.defineProperty(String.prototype, 'replaceAll', {
+              configurable: true,
+              writable: true,
+              value: function (s, r) {
+                return s instanceof RegExp ? this.replace(s, r) : this.split(String(s)).join(String(r));
+              }
+            });
+          }
+        } catch (e) {}
+
+        try {
+          if (typeof Promise !== 'undefined' && typeof Promise.withResolvers !== 'function') {
+            Promise.withResolvers = function () {
+              var res, rej;
+              var p = new this(function (resolve, reject) { res = resolve; rej = reject; });
+              return { promise: p, resolve: res, reject: rej };
+            };
+          }
+        } catch (e) {}
+
+        try {
+          if (typeof crypto !== 'undefined' && typeof crypto.randomUUID !== 'function') {
+            var fallbackUuid = function () {
+              var b = new Uint8Array(16);
+              if (typeof crypto.getRandomValues === 'function') {
+                crypto.getRandomValues(b);
+              } else {
+                for (var i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
+              }
+              b[6] = (b[6] & 0x0f) | 0x40;
+              b[8] = (b[8] & 0x3f) | 0x80;
+              var h = '';
+              for (var j = 0; j < 16; j++) h += (b[j] < 16 ? '0' : '') + b[j].toString(16);
+              return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+            };
+            try {
+              Object.defineProperty(crypto, 'randomUUID', { configurable: true, writable: true, value: fallbackUuid });
+            } catch (e1) {
+              try { crypto.randomUUID = fallbackUuid; } catch (e2) {}
+            }
+          }
+        } catch (e) {}
+
+        try {
+          if (typeof window.structuredClone !== 'function') {
+            window.structuredClone = function (val) {
+              if (val === null || typeof val !== 'object') return val;
+              if (val instanceof Uint8Array) return new Uint8Array(val);
+              return JSON.parse(JSON.stringify(val));
+            };
+          }
+        } catch (e) {}
+
+        try {
+          if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any !== 'function' && typeof AbortController !== 'undefined') {
+            AbortSignal.any = function (signals) {
+              var ctrl = new AbortController();
+              if (!signals || !signals.length) return ctrl.signal;
+              for (var i = 0; i < signals.length; i++) {
+                var sig = signals[i];
+                if (!sig) continue;
+                if (sig.aborted) {
+                  ctrl.abort(sig.reason);
+                  return ctrl.signal;
+                }
+                (function (s) {
+                  s.addEventListener('abort', function () {
+                    ctrl.abort(s.reason);
+                  }, { once: true });
+                })(sig);
+              }
+              return ctrl.signal;
+            };
+          }
+        } catch (e) {}
+
+        if (typeof window.__DOKS_TRACE__ === 'function') {
+          window.__DOKS_TRACE__('02_polyfills_ok');
+        }
       })();
     </script>
   </head>
   <body style="margin:0;background:#090a0f;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
     <div id="app">
-      <div id="doks-boot-loader" style="position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#090a0f;color:#94a3b8;font-size:14px;padding:24px;text-align:center;">
+      <div id="doks-boot-loader" style="position:fixed;top:0;right:0;bottom:0;left:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#090a0f;color:#94a3b8;font-size:14px;padding:24px;text-align:center;">
         <div style="width:28px;height:28px;border:2px solid rgba(139,92,246,0.28);border-top-color:#8b5cf6;border-radius:50%;animation:doksSpin 0.8s linear infinite;"></div>
         <div>Loading Doks...</div>
       </div>

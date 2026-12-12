@@ -236,6 +236,57 @@ describe('v101 iOS WebKit Site Loader, Polyfills, Storage & Server Compatibility
           process.env.DOKS_ALLOWED_HOSTS = prevAllowedHosts;
         }
       }
+
+      // 8. Missing hashed JS/CSS assets must return 404 text/plain (never 200 index.html under nosniff)
+      const missingAssetRes = await fastify.inject({
+        method: 'GET',
+        url: '/assets/index-stale-hash.js',
+        headers: {
+          host: 'doks.onrender.com'
+        }
+      });
+      expect(missingAssetRes.statusCode).toBe(404);
+      expect(String(missingAssetRes.headers['content-type'] || '')).toContain('text/plain');
+      expect(missingAssetRes.body).not.toContain('<!doctype html>');
+
+      // 9. /reset endpoint sends Clear-Site-Data and wipes client storage before redirecting
+      const resetRes = await fastify.inject({
+        method: 'GET',
+        url: '/reset',
+        headers: {
+          host: 'doks.onrender.com'
+        }
+      });
+      expect(resetRes.statusCode).toBe(200);
+      expect(String(resetRes.headers['clear-site-data'] || '')).toContain('"cache"');
+      expect(String(resetRes.headers['clear-site-data'] || '')).toContain('"storage"');
+      expect(String(resetRes.headers['cache-control'] || '')).toContain('no-store');
+      expect(resetRes.body).toContain('doks_client_cache');
+
+      // 10. Pre-auth /api/diag and /api/diag.gif beacons succeed (even with iOS WKWebView Origin: null)
+      const diagPostRes = await fastify.inject({
+        method: 'POST',
+        url: '/api/diag',
+        headers: {
+          host: 'doks.onrender.com',
+          origin: 'null',
+          'content-type': 'application/json'
+        },
+        payload: JSON.stringify({ s: '01_head', t: 12, e: 'test' })
+      });
+      expect(diagPostRes.statusCode).toBe(204);
+
+      const diagGifRes = await fastify.inject({
+        method: 'GET',
+        url: '/api/diag.gif?s=01_head&t=12',
+        headers: {
+          host: 'doks.onrender.com',
+          origin: 'null'
+        }
+      });
+      expect(diagGifRes.statusCode).toBe(200);
+      expect(String(diagGifRes.headers['content-type'] || '')).toContain('image/gif');
+      expect(String(diagGifRes.headers['cache-control'] || '')).toContain('no-store');
     } finally {
       await fastify.close();
       await ps.stop();
@@ -246,21 +297,37 @@ describe('v101 iOS WebKit Site Loader, Polyfills, Storage & Server Compatibility
     }
   });
 
-  it('ships Safari/iOS WebKit loader, IndexedDB timeout, Yjs sleep-resume, and safeCopyText safeguards', () => {
+  it('ships Safari/iOS WebKit loader, CSS viewport lock, Render proxy/WS hardening, IndexedDB timeout, Yjs sleep-resume, and safeCopyText safeguards', () => {
     const htmlSrc = fs.readFileSync(path.resolve(process.cwd(), 'web/index.html'), 'utf-8');
     const viteSrc = fs.readFileSync(path.resolve(process.cwd(), 'web/vite.config.ts'), 'utf-8');
+    const styleSrc = fs.readFileSync(path.resolve(process.cwd(), 'web/src/style.css'), 'utf-8');
     const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'web/src/app.tsx'), 'utf-8');
     const idbSrc = fs.readFileSync(path.resolve(process.cwd(), 'web/src/state/indexeddb-cache.ts'), 'utf-8');
     const yjsSrc = fs.readFileSync(path.resolve(process.cwd(), 'web/src/state/yjs-client.ts'), 'utf-8');
+    const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'agent/src/server/http-server.ts'), 'utf-8');
 
     expect(htmlSrc).toContain('__DOKS_BOOTED__');
     expect(htmlSrc).toContain('__DOKS_SHOW_BOOT_ERROR__');
+    expect(htmlSrc).toContain('__DOKS_TRACE__');
+    expect(htmlSrc).toContain('securitypolicyviolation');
+    expect(htmlSrc).toContain('bfcache_restore');
+    expect(htmlSrc).toContain('}, true);');
     expect(htmlSrc).toContain('crypto.randomUUID');
     expect(htmlSrc).toContain('Promise.withResolvers');
+    expect(htmlSrc).toContain('AbortSignal.any');
+    expect(htmlSrc).toContain("'/reset'");
 
     expect(viteSrc).toContain("safari15");
     expect(viteSrc).toContain('iosWebKitHtmlLoaderPlugin');
     expect(viteSrc).toContain('vendor-editor');
+    expect(viteSrc).toContain('modulePreload: false');
+    expect(viteSrc).toContain("dedupe: ['yjs'");
+
+    expect(styleSrc).not.toContain('-webkit-fill-available');
+    expect(styleSrc).toContain('@supports (height: 100dvh)');
+
+    expect(serverSrc).toContain('trustProxy: true');
+    expect(serverSrc).toContain('perMessageDeflate: false');
 
     expect(appSrc).toContain('LazyNoteEditor');
     expect(appSrc).toContain('retryStatusBootstrap');
@@ -271,6 +338,7 @@ describe('v101 iOS WebKit Site Loader, Polyfills, Storage & Server Compatibility
 
     expect(yjsSrc).toContain('pageshow');
     expect(yjsSrc).toContain('visibilitychange');
+    expect(yjsSrc).toContain('lastWsActivityAt');
 
     // safeCopyText never throws when navigator.clipboard is unavailable (iOS Safari on HTTP LAN)
     expect(() => safeCopyText('http://192.168.1.5:4780/b/default')).not.toThrow();
