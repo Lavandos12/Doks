@@ -97,7 +97,7 @@ describe('v102 iOS Deep Audit & Render Cloud Fixes', () => {
 
       const dm = new DocManager(new StateStore(statePath));
       const am = new AttachmentManager(vaultPath, blobsDir);
-      const savedAtt = am.saveAttachment(Buffer.from('%PDF-1.4\nhello world\n%%EOF'), 'sample.pdf', 'application/pdf');
+      const savedAtt = am.saveAttachment(Buffer.from('%PDF-1.4\nhello world\n%%EOF'), 'sample.pdf');
 
       const config: AgentConfig = {
         agentId: 'v102-agent',
