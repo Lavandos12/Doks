@@ -565,7 +565,7 @@ export const MobileCanvasOverview: FunctionComponent<MobileCanvasOverviewProps> 
                 .map((l) => {
                   const done = /^-\s*\[[xX]\]/.test(l);
                   const clean = l.replace(/^-\s*\[[ xX]\]\s*/, '').trim();
-                  return `${done ? '✓' : '○'} ${clean}`;
+                  return `${done ? '[x]' : '[ ]'} ${clean}`;
                 });
             } else if (n.type === 'kanban' && n.description) {
               previewLines = n.description
