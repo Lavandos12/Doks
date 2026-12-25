@@ -109,15 +109,18 @@ import {
 } from '../../utils/documentViewer.js';
 import {
   getMobileSafeTextRendering,
+  hitTestOverviewNode,
   isConstrainedMobileBrowser,
   selectMobileDecodedImageIds,
   shouldInlineFileDataUrl,
   shouldMountHeavyPdfOnMobile,
   shouldMountImageOnMobile,
   shouldRenderStaticTextNode,
+  shouldUseMobileCanvasOverview,
   shouldUseMobileWidgetLod,
   shouldUseSimplifiedMobileCard
 } from '../../utils/mobileMemory.js';
+import { MobileCanvasOverview } from './MobileCanvasOverview.js';
 import { useCanvasDropZone } from '../../hooks/useCanvasDropZone.js';
 import { seedDefaultBoard } from './board-seed.js';
 import { Icon, type IconName } from '../Icons.js';
@@ -1233,6 +1236,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     []
   );
 
+  const overviewRedrawRef = useRef<(() => void) | null>(null);
   const scheduleTouchViewportUpdate = useCallback(
     (target: Partial<ViewportCoord>) => {
       const curTarget = targetViewportRef.current;
@@ -1253,6 +1257,18 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       if (viewportAnimatingRef.current) {
         viewportAnimatingRef.current = false;
         setIsViewportAnimating(false);
+      }
+
+      // While in mobile 2D canvas overview (< 35% zoom), repaint canvas directly at 60fps
+      // with zero Preact re-renders until touchend or zoom crosses into DOM mode.
+      const stayingInOverview =
+        overviewRedrawRef.current !== null &&
+        viewportRef.current.zoom < 0.35 &&
+        nextTarget.zoom < 0.35;
+      if (stayingInOverview) {
+        viewportRef.current = nextTarget;
+        overviewRedrawRef.current?.();
+        return;
       }
 
       if (touchRafIdRef.current === null) {
@@ -1361,11 +1377,13 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
   }, [nodesList]);
 
   const isMobileMemoryConstrained = useMemo(() => isConstrainedMobileBrowser(), []);
+  const useMobileCanvasOverview = shouldUseMobileCanvasOverview(isMobileMemoryConstrained, viewport.zoom);
 
   const viewportWorldBounds = useMemo(() => {
     const safeZoom = viewport.zoom > 0 ? viewport.zoom : 1;
-    const marginX = (containerSize.width / safeZoom) * 0.25;
-    const marginY = (containerSize.height / safeZoom) * 0.25;
+    const marginFactor = isMobileMemoryConstrained ? 0.08 : 0.25;
+    const marginX = (containerSize.width / safeZoom) * marginFactor;
+    const marginY = (containerSize.height / safeZoom) * marginFactor;
     const left = -viewport.x / safeZoom - marginX;
     const top = -viewport.y / safeZoom - marginY;
     const right = left + containerSize.width / safeZoom + 2 * marginX;
@@ -1373,9 +1391,10 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     const centerX = (-viewport.x + containerSize.width * 0.5) / safeZoom;
     const centerY = (-viewport.y + containerSize.height * 0.5) / safeZoom;
     return { left, top, right, bottom, centerX, centerY };
-  }, [viewport, containerSize]);
+  }, [viewport, containerSize, isMobileMemoryConstrained]);
 
   const visibleNodes = useMemo(() => {
+    if (useMobileCanvasOverview) return [];
     const cullThreshold = isMobileMemoryConstrained ? 6 : 40;
     if (nodesList.length < cullThreshold) return nodesList;
     const { left, top, right, bottom } = viewportWorldBounds;
@@ -1387,7 +1406,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       const live = nodeLookup.get(n.id) || n;
       return live.x + live.w >= left && live.x <= right && live.y + live.h >= top && live.y <= bottom;
     });
-  }, [nodesList, nodeLookup, viewportWorldBounds, isMobileMemoryConstrained, selectedNodeIds, editingNodeId, dragState]);
+  }, [nodesList, nodeLookup, viewportWorldBounds, isMobileMemoryConstrained, useMobileCanvasOverview, selectedNodeIds, editingNodeId, dragState]);
   const visibleNodesRef = useRef<BoardNodeData[]>(visibleNodes);
   visibleNodesRef.current = visibleNodes;
 
@@ -1418,15 +1437,15 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       }
       (window as any).__DOKS_TRACE__(
         '12_board_nodes',
-        `n=${nodesList.length},vis=${visibleNodes.length},img=${imgCount},pdf=${pdfCount},e=${edgesList.length},z=${viewport.zoom.toFixed(2)}`
+        `n=${nodesList.length},vis=${visibleNodes.length},img=${imgCount},pdf=${pdfCount},e=${edgesList.length},z=${viewport.zoom.toFixed(2)},mode=${useMobileCanvasOverview ? 'canvas' : 'dom'}`
       );
       requestAnimationFrame(() => {
         if (typeof (window as any).__DOKS_TRACE__ === 'function') {
-          (window as any).__DOKS_TRACE__('13_first_paint', `z=${viewportRef.current.zoom.toFixed(2)}`);
+          (window as any).__DOKS_TRACE__('13_first_paint', `z=${viewportRef.current.zoom.toFixed(2)},mode=${shouldUseMobileCanvasOverview(isMobileMemoryConstrained, viewportRef.current.zoom) ? 'canvas' : 'dom'}`);
         }
       });
     }
-  }, [boardId, nodesList, visibleNodes.length, edgesList.length, viewport.zoom]);
+  }, [boardId, nodesList, visibleNodes.length, edgesList.length, viewport.zoom, useMobileCanvasOverview, isMobileMemoryConstrained]);
 
   // Sync Yjs docs and setup Awareness
   useEffect(() => {
@@ -2063,7 +2082,30 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       if (!state.moved && state.mode === 'pan') {
         const tool = activeToolRef.current;
         const pos = screenToCanvas(state.startX, state.startY);
-        if (
+        // On mobile 2D canvas overview (< 35% zoom), tapping a card zooms directly into it
+        if (shouldUseMobileCanvasOverview(isMobileMemoryConstrained, viewportRef.current.zoom)) {
+          const hit = hitTestOverviewNode(nodesListRef.current, pos.x, pos.y);
+          if (hit) {
+            hasUserNavigatedRef.current = true;
+            const availW = containerRef.current?.clientWidth || window.innerWidth || 390;
+            const availH = containerRef.current?.clientHeight || window.innerHeight || 844;
+            const fitScale = Math.min((availW * 0.86) / Math.max(120, hit.w), (availH * 0.72) / Math.max(100, hit.h));
+            const targetZoom = Math.min(1.0, Math.max(0.4, fitScale));
+            const cx = hit.x + hit.w * 0.5;
+            const cy = hit.y + hit.h * 0.5;
+            const tx = Math.round(availW * 0.5 - cx * targetZoom);
+            const ty = Math.round(availH * 0.5 - cy * targetZoom);
+            setSelectedNodeIds(new Set([hit.id]));
+            setSelectedEdgeId(null);
+            animateToViewport({ x: tx, y: ty, zoom: targetZoom }, false);
+          } else {
+            setSelectedNodeIds(new Set());
+            setSelectedEdgeId(null);
+            setIsBoardsPopoverOpen(false);
+            setIsExportMenuOpen(false);
+            setActiveFlyout('none');
+          }
+        } else if (
           !isViewerMode.value &&
           !isBoardLockedReadOnly &&
           (tool === 'sticky' ||
@@ -6178,6 +6220,26 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         );
       })()}
 
+      {/* Mobile/iOS 2D Canvas Overview (< 35% zoom): single <=8 MB screen-space <canvas> prevents GPUProcess Jetsam kills */}
+      {useMobileCanvasOverview ? (
+        <>
+          <MobileCanvasOverview
+            nodes={nodesList}
+            edges={edgesList}
+            viewportRef={viewportRef}
+            containerSize={containerSize}
+            gridType={gridType}
+            canvasColors={CANVAS_COLORS}
+            redrawRef={overviewRedrawRef}
+          />
+          {nodesList.length > 0 && (
+            <div class="mobile-overview-hint-pill" data-testid="mobile-overview-hint">
+              Overview &bull; Tap card or pinch to zoom
+            </div>
+          )}
+        </>
+      ) : (
+      <>
       {/* Dynamic Infinite Adaptive LOD Canvas Grid Layer (Miro-Grade Smooth Two-Octave Cross-Fade) */}
       {gridType !== 'none' && (() => {
         const cleanBoardId = (boardId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -6349,6 +6411,47 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         />
       )}
 
+      {/* On iOS / constrained mobile zoomed-in mode, render edges in strict screen-space SVG outside .board-transform-layer */}
+      {isMobileMemoryConstrained && (
+        <CanvasEdgesLayer
+          nodesMap={nodesBoxMap}
+          edges={canvasEdges}
+          selectedEdgeId={isBoardLockedReadOnly ? null : selectedEdgeId}
+          viewportZoom={viewport.zoom}
+          viewportBounds={viewportWorldBounds}
+          screenSpaceViewport={{
+            x: viewport.x,
+            y: viewport.y,
+            zoom: viewport.zoom,
+            width: containerSize.width,
+            height: containerSize.height
+          }}
+          isMobile={true}
+          readOnly={isBoardLockedReadOnly}
+          onSelectEdge={(id) => {
+            if (isViewerMode.value) return;
+            setContextMenu(null);
+            setQuickConnect(null);
+            setActiveFlyout('none');
+            setSelectedEdgeId(id);
+            if (id) setSelectedNodeIds(new Set());
+          }}
+          onUpdateEdge={handleUpdateEdge}
+          onDeleteEdge={handleDeleteEdge}
+          onStartReconnect={(edgeId, which, startPoint) => {
+            if (isViewerMode.value) return;
+            setReconnectEdgeState({
+              edgeId,
+              which,
+              startPoint,
+              currentX: startPoint.x,
+              currentY: startPoint.y,
+              snappedTarget: null
+            });
+          }}
+        />
+      )}
+
       {/* Infinite Scaled Layer */}
       <div
         class="board-transform-layer"
@@ -6377,14 +6480,15 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
           </div>
         )}
 
-        {/* Canvas Edges Layer: 18px hitboxes, dynamic arrowheads, labels & Edge Inspector */}
+        {/* Canvas Edges Layer: desktop world-space SVG (mobile renders in strict screen space above) */}
+        {!isMobileMemoryConstrained && (
         <CanvasEdgesLayer
           nodesMap={nodesBoxMap}
           edges={canvasEdges}
           selectedEdgeId={isBoardLockedReadOnly ? null : selectedEdgeId}
           viewportZoom={viewport.zoom}
           viewportBounds={viewportWorldBounds}
-          isMobile={isMobileMemoryConstrained}
+          isMobile={false}
           readOnly={isBoardLockedReadOnly}
           onSelectEdge={(id) => {
             if (isViewerMode.value) return;
@@ -6408,6 +6512,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
             });
           }}
         />
+        )}
 
         {/* SVG Snap Lines & Interactive Drag Lines (mounted only while actively dragging/connecting) */}
         {(alignmentGuides.length > 0 || Boolean(reconnectEdgeState) || Boolean(connectingState)) && (
@@ -8983,6 +9088,8 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
           </div>
         ))}
       </div>
+      </>
+      )}
 
       {/* Quick Connect Drop Mini-Menu on Empty Space (clamped to viewport) */}
       {!isViewerMode.value && quickConnect && (() => {

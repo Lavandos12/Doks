@@ -14,7 +14,10 @@ import {
   shouldMountImageOnMobile,
   selectMobileDecodedImageIds,
   shouldUseMobileWidgetLod,
-  shouldRenderStaticTextNode
+  shouldRenderStaticTextNode,
+  shouldUseMobileCanvasOverview,
+  computeMobileOverviewCanvasSize,
+  hitTestOverviewNode
 } from '../../web/src/utils/mobileMemory.js';
 
 describe('v102 iOS Deep Audit & Render Cloud Fixes', () => {
@@ -61,6 +64,30 @@ describe('v102 iOS Deep Audit & Render Cloud Fixes', () => {
       expect(shouldRenderStaticTextNode(false, false, false, true)).toBe(true);
       expect(shouldRenderStaticTextNode(true, true, true, false)).toBe(false);
       expect(shouldRenderStaticTextNode(false, false, false, false)).toBe(false);
+    });
+
+    it('switches mobile overview (< 35% zoom) to a strictly bounded <=8MB 2D canvas and hit-tests cards over frames', () => {
+      expect(shouldUseMobileCanvasOverview(true, 0.05)).toBe(true);
+      expect(shouldUseMobileCanvasOverview(true, 0.1)).toBe(true);
+      expect(shouldUseMobileCanvasOverview(true, 0.34)).toBe(true);
+      expect(shouldUseMobileCanvasOverview(true, 0.35)).toBe(false);
+      expect(shouldUseMobileCanvasOverview(true, 0.8)).toBe(false);
+      expect(shouldUseMobileCanvasOverview(false, 0.05)).toBe(false);
+
+      // iPhone 13 Pro Max 428x926 @ 3x DPR must stay capped <= 2M pixels (~8 MB RGBA)
+      const backing = computeMobileOverviewCanvasSize(428, 926, 3);
+      expect(backing.width * backing.height).toBeLessThanOrEqual(2_000_000);
+      expect(backing.dpr).toBeLessThanOrEqual(2);
+
+      // Tapping inside a card sitting on top of a giant frame picks the card, not the frame
+      const sampleNodes = [
+        { id: 'big-frame', type: 'frame', x: 0, y: 0, w: 3000, h: 2000, z: 1 },
+        { id: 'card-1', type: 'file', x: 100, y: 100, w: 500, h: 600, z: 10 },
+        { id: 'draw-1', type: 'drawing', x: 120, y: 120, w: 200, h: 200, z: 25 }
+      ];
+      expect(hitTestOverviewNode(sampleNodes, 250, 250)?.id).toBe('card-1');
+      expect(hitTestOverviewNode(sampleNodes, 2000, 1500)?.id).toBe('big-frame');
+      expect(hitTestOverviewNode(sampleNodes, 5000, 5000)).toBeNull();
     });
   });
 
@@ -266,10 +293,12 @@ describe('v102 iOS Deep Audit & Render Cloud Fixes', () => {
       expect(canvasSrc).toContain("el.addEventListener('touchmove', onTouchMove, { passive: false })");
       expect(canvasSrc).toContain('12_board_nodes');
 
-      // CanvasEdgesLayer drops unused <marker> defs and uses bounded viewBox
+      // CanvasEdgesLayer drops unused <marker> defs, uses bounded viewBox, and supports strict screen-space mode on mobile
       expect(edgesSrc).not.toContain('<marker');
       expect(edgesSrc).toContain('bounded-svg-layer');
       expect(edgesSrc).toContain('allowForeignObjectLabels');
+      expect(edgesSrc).toContain('screenSpaceViewport');
+      expect(canvasSrc).toContain('MobileCanvasOverview');
 
       // PDF viewer polyfills Promise.withResolvers inside worker Blob
       expect(pdfSrc).toContain('Promise.withResolvers');

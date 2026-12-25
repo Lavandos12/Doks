@@ -46,6 +46,12 @@ interface Props {
   selectedEdgeId: string | null;
   viewportZoom?: number;
   viewportBounds?: { left: number; top: number; right: number; bottom: number } | null;
+  /**
+   * When provided (e.g. on iOS / constrained mobile), renders the SVG strictly in screen space
+   * (`width × height`) outside `.board-transform-layer` so WebKit NEVER allocates multi-thousand-pixel
+   * SVG backing stores.
+   */
+  screenSpaceViewport?: { x: number; y: number; zoom: number; width: number; height: number } | null;
   isMobile?: boolean;
   readOnly?: boolean;
   /** Keep false when BoardCanvas renders EdgeInspectorBar in clamped screen space */
@@ -343,6 +349,7 @@ export const CanvasEdgesLayer: FunctionComponent<Props> = ({
   selectedEdgeId,
   viewportZoom,
   viewportBounds,
+  screenSpaceViewport = null,
   isMobile = false,
   readOnly,
   renderInspectorInline = false,
@@ -444,33 +451,15 @@ export const CanvasEdgesLayer: FunctionComponent<Props> = ({
     return null;
   }
 
+  const useScreenSpace = Boolean(screenSpaceViewport && screenSpaceViewport.width > 0 && screenSpaceViewport.height > 0);
   const svgX = Number.isFinite(minX) ? Math.floor(minX) : 0;
   const svgY = Number.isFinite(minY) ? Math.floor(minY) : 0;
   const svgW = Number.isFinite(maxX) ? Math.max(1, Math.ceil(maxX - svgX)) : 1;
   const svgH = Number.isFinite(maxY) ? Math.max(1, Math.ceil(maxY - svgY)) : 1;
-  const safeZoom = viewportZoom ?? 1;
-  const allowForeignObjectLabels = !isMobile || safeZoom >= 0.25;
+  const safeZoom = viewportZoom ?? screenSpaceViewport?.zoom ?? 1;
+  const allowForeignObjectLabels = !isMobile;
 
-  return (
-    <Fragment>
-      {preparedEdges.length > 0 && (
-      <svg
-        className="doks-edges-svg-layer canvas-svg-layer bounded-svg-layer"
-        width={svgW}
-        height={svgH}
-        viewBox={`${svgX} ${svgY} ${svgW} ${svgH}`}
-        style={{
-          position: 'absolute',
-          left: `${svgX}px`,
-          top: `${svgY}px`,
-          width: `${svgW}px`,
-          height: `${svgH}px`,
-          overflow: 'hidden',
-          pointerEvents: 'none',
-          zIndex: 12,
-        }}
-      >
-        {preparedEdges.map(({ edge, p1, p2, path, labelX, labelY, startAngle, endAngle }) => {
+  const edgeNodes = preparedEdges.map(({ edge, p1, p2, path, labelX, labelY, startAngle, endAngle }) => {
           const isSelected = selectedEdgeId === edge.id;
           const strokeColor = edge.color || DEFAULT_EDGE_COLOR;
           const strokeWidth = edge.thickness || 2;
@@ -667,8 +656,52 @@ export const CanvasEdgesLayer: FunctionComponent<Props> = ({
               )}
             </g>
           );
-        })}
-      </svg>
+        });
+
+  return (
+    <Fragment>
+      {preparedEdges.length > 0 && (
+        useScreenSpace && screenSpaceViewport ? (
+          <svg
+            className="doks-edges-svg-layer canvas-svg-layer bounded-svg-layer screen-space-edges-svg"
+            width={Math.max(1, Math.round(screenSpaceViewport.width))}
+            height={Math.max(1, Math.round(screenSpaceViewport.height))}
+            viewBox={`0 0 ${Math.max(1, Math.round(screenSpaceViewport.width))} ${Math.max(1, Math.round(screenSpaceViewport.height))}`}
+            style={{
+              position: 'absolute',
+              left: 0,
+              top: 0,
+              width: `${Math.max(1, Math.round(screenSpaceViewport.width))}px`,
+              height: `${Math.max(1, Math.round(screenSpaceViewport.height))}px`,
+              overflow: 'hidden',
+              pointerEvents: 'none',
+              zIndex: 2,
+            }}
+          >
+            <g transform={`translate(${screenSpaceViewport.x}, ${screenSpaceViewport.y}) scale(${screenSpaceViewport.zoom})`}>
+              {edgeNodes}
+            </g>
+          </svg>
+        ) : (
+          <svg
+            className="doks-edges-svg-layer canvas-svg-layer bounded-svg-layer"
+            width={svgW}
+            height={svgH}
+            viewBox={`${svgX} ${svgY} ${svgW} ${svgH}`}
+            style={{
+              position: 'absolute',
+              left: `${svgX}px`,
+              top: `${svgY}px`,
+              width: `${svgW}px`,
+              height: `${svgH}px`,
+              overflow: 'hidden',
+              pointerEvents: 'none',
+              zIndex: 12,
+            }}
+          >
+            {edgeNodes}
+          </svg>
+        )
       )}
 
       {/* Legacy optional inline inspector if used standalone outside BoardCanvas */}

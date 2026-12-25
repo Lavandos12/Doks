@@ -302,6 +302,74 @@ export function getMobileSafeTextRendering(
 }
 
 /**
+ * On constrained mobile browsers (iOS Safari / Chrome iOS / WKWebView), render the entire
+ * zoomed-out overview (< 35% zoom) on a single screen-space 2D <canvas> (~6-8 MB max)
+ * instead of mounting scaled DOM cards + giant world-space SVGs that trigger GPUProcess Jetsam kills.
+ */
+export const MOBILE_CANVAS_OVERVIEW_ZOOM_THRESHOLD = 0.35;
+
+export function shouldUseMobileCanvasOverview(
+  isMobile: boolean,
+  zoom: number
+): boolean {
+  if (!isMobile) return false;
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  return safeZoom < MOBILE_CANVAS_OVERVIEW_ZOOM_THRESHOLD;
+}
+
+/**
+ * Computes strictly bounded backing-store dimensions for the mobile overview <canvas>
+ * so even iPhone 13 Pro Max (3x DPR) stays well under ~8 MB RGBA.
+ */
+export function computeMobileOverviewCanvasSize(
+  cssWidth: number,
+  cssHeight: number,
+  devicePixelRatio: number
+): { width: number; height: number; dpr: number } {
+  const safeW = Math.max(1, Math.round(Number.isFinite(cssWidth) ? cssWidth : 390));
+  const safeH = Math.max(1, Math.round(Number.isFinite(cssHeight) ? cssHeight : 844));
+  const rawDpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
+  const cappedDpr = Math.min(2, Math.max(1, rawDpr));
+  const clamped = clampCanvasDimensions(safeW * cappedDpr, safeH * cappedDpr, 2_000_000);
+  return {
+    width: clamped.width,
+    height: clamped.height,
+    dpr: clamped.width / safeW
+  };
+}
+
+/**
+ * Finds the top-most node hit by a tap in world coordinates on the mobile overview canvas,
+ * prioritizing content cards over background frames so users can tap directly into cards.
+ */
+export function hitTestOverviewNode<
+  T extends { id: string; type: string; x: number; y: number; w: number; h: number; z?: number; deleted?: boolean }
+>(nodes: ReadonlyArray<T>, worldX: number, worldY: number): T | null {
+  let bestCard: T | null = null;
+  let bestCardZ = -Infinity;
+  let bestFrame: T | null = null;
+  let bestFrameZ = -Infinity;
+
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const n = nodes[i];
+    if (n.deleted || n.type === 'drawing') continue;
+    if (worldX < n.x || worldX > n.x + n.w || worldY < n.y || worldY > n.y + n.h) continue;
+    const z = typeof n.z === 'number' && Number.isFinite(n.z) ? n.z : (n.type === 'frame' ? 1 : 10);
+    if (n.type === 'frame') {
+      if (!bestFrame || z > bestFrameZ) {
+        bestFrame = n;
+        bestFrameZ = z;
+      }
+    } else if (!bestCard || z > bestCardZ) {
+      bestCard = n;
+      bestCardZ = z;
+    }
+  }
+
+  return bestCard || bestFrame;
+}
+
+/**
  * Prevents post-sync `Y.encodeStateAsUpdate` + IndexedDB structured-clone RAM spikes
  * from crashing constrained iOS WebKit tabs (especially read-only mobile viewers).
  */
