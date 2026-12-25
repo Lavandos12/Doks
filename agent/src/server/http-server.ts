@@ -146,6 +146,9 @@ export class AgentHttpServer {
   private webDistPath: string;
   private p2pMeshEnabled = true;
   private bridgeService: BridgeService;
+  private restorePromise: Promise<void> = Promise.resolve();
+  private isRestoring = false;
+  private lastSecBlockLogAt = 0;
 
   constructor(options: HttpServerOptions) {
     this.config = options.config;
@@ -156,7 +159,20 @@ export class AgentHttpServer {
     this.s3Storage = options.s3Storage;
     const startupPassword = process.env.DOKS_PASSWORD || process.env.TEAM_PASSWORD || '';
     if (startupPassword) {
-      const salt = this.config.teamKey || this.config.agentId || 'doks-default';
+      const explicitSalt = process.env.DOKS_SESSION_SECRET || process.env.DOKS_TEAM_KEY || '';
+      const isEphemeralCloud = Boolean(
+        process.env.RENDER ||
+        process.env.RENDER_SERVICE_ID ||
+        process.env.DOKS_CLOUD ||
+        process.env.RAILWAY_ENVIRONMENT ||
+        process.env.FLY_APP_NAME ||
+        (process.env.NODE_ENV === 'production' && (process.env.S3_BUCKET || process.env.R2_BUCKET))
+      );
+      const salt =
+        explicitSalt ||
+        (isEphemeralCloud
+          ? 'doks-cloud-session-v1'
+          : (this.config.teamKey || this.config.agentId || 'doks-default'));
       this.sessionToken = crypto
         .createHmac('sha256', startupPassword)
         .update(`doks-host-session-v1:${salt}`)
@@ -254,6 +270,12 @@ export class AgentHttpServer {
       }
     });
 
+    // Lightweight Render / container health check route (never sets cookies or renders HTML)
+    this.fastify.get('/healthz', async (_req, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      return { ok: true, restoring: this.isRestoring };
+    });
+
     // Hard cache & client-storage recovery route for iOS Safari / WKWebView
     this.fastify.get('/reset', async (_req, reply) => {
       reply.header('Clear-Site-Data', '"cache", "storage"');
@@ -294,7 +316,7 @@ export class AgentHttpServer {
       if (!reply.hasHeader('Content-Security-Policy')) {
         reply.header(
           'Content-Security-Policy',
-          "default-src 'self'; script-src 'self' 'unsafe-inline' blob:; worker-src 'self' blob:; child-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; media-src 'self' data: blob:; frame-src 'self' blob: data:; object-src 'self' blob: data:; connect-src 'self' ws: wss: blob: data:;"
+          "default-src 'self'; script-src 'self' 'unsafe-inline' blob: 'wasm-unsafe-eval'; worker-src 'self' blob:; child-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; media-src 'self' data: blob:; frame-src 'self' blob: data:; object-src 'self' blob: data:; connect-src 'self' ws: wss: blob: data:;"
         );
       }
     });
@@ -313,6 +335,7 @@ export class AgentHttpServer {
 
       // Strict Host header validation (1.2 & 1.3)
       if (!this.isAllowedHost(hostName)) {
+        this.logSecurityBlock('host', req.method, req.url, `host=${effectiveHost}`, req.headers['user-agent']);
         reply.code(403).send({ error: 'Forbidden: Invalid Host header' });
         return;
       }
@@ -321,6 +344,7 @@ export class AgentHttpServer {
       const isStaticPublicGet =
         ((req.method === 'GET' || req.method === 'HEAD') &&
           (rawUrlPath === '/' ||
+            rawUrlPath === '/healthz' ||
             rawUrlPath === '/reset' ||
             rawUrlPath === '/api/diag.gif' ||
             rawUrlPath.startsWith('/b/') ||
@@ -349,10 +373,12 @@ export class AgentHttpServer {
               isCloudflareOrigin;
 
             if (!isAllowed) {
+              this.logSecurityBlock('origin', req.method, rawUrlPath, `origin=${origin} host=${effectiveHost}`, req.headers['user-agent']);
               reply.code(403).send({ error: 'Forbidden: Invalid Origin header' });
               return;
             }
           } catch {
+            this.logSecurityBlock('origin_parse', req.method, rawUrlPath, `origin=${origin} host=${effectiveHost}`, req.headers['user-agent']);
             reply.code(403).send({ error: 'Forbidden: Invalid Origin header' });
             return;
           }
@@ -409,6 +435,7 @@ export class AgentHttpServer {
       // Static UI (/ and /b/), /reset, pre-auth boot diagnostics, network status, auth login
       const isPublicBootstrapRoute =
         urlPath === '/' ||
+        urlPath === '/healthz' ||
         urlPath === '/reset' ||
         urlPath.startsWith('/b/') ||
         urlPath === '/api/status' ||
@@ -421,6 +448,7 @@ export class AgentHttpServer {
         urlPath === '/favicon.svg';
 
       const isImmutableStaticAsset =
+        urlPath === '/healthz' ||
         urlPath.startsWith('/assets/') ||
         urlPath === '/favicon.svg' ||
         urlPath === '/api/diag' ||
@@ -475,6 +503,23 @@ export class AgentHttpServer {
         }
       }
     });
+  }
+
+  public setRestorePromise(promise: Promise<void>): void {
+    this.isRestoring = true;
+    this.restorePromise = promise
+      .catch(() => {})
+      .finally(() => {
+        this.isRestoring = false;
+      });
+  }
+
+  private logSecurityBlock(kind: string, method: string, urlPath: string, detail: string, userAgent?: string): void {
+    const now = Date.now();
+    if (now - this.lastSecBlockLogAt < 1000) return;
+    this.lastSecBlockLogAt = now;
+    const ua = String(userAgent || '').replace(/[\r\n\t]+/g, ' ').slice(0, 120);
+    console.warn(`[IOS_SEC_BLOCK] kind=${kind} ${method} ${urlPath} ${detail} ua=${ua}`);
   }
 
   public getBridgeService(): BridgeService {
@@ -890,7 +935,8 @@ export class AgentHttpServer {
         allowSolo: isViewer ? this.bridgeService.isSoloAllowed() : isHost,
         bridge: this.getSafeBridgeStatus(isHost),
         passwordRequired: isAuthRequired,
-        authenticated: isAuthenticated
+        authenticated: isAuthenticated,
+        restoring: this.isRestoring
       };
     });
 
@@ -1761,10 +1807,13 @@ export class AgentHttpServer {
         reply.code(206);
         reply.header('Content-Range', `bytes ${start}-${end}/${att.size}`);
         reply.header('Accept-Ranges', 'bytes');
+        reply.header('Cache-Control', 'private, max-age=31536000, immutable');
         reply.header('Content-Length', chunkSize);
         reply.header('Content-Type', att.mimeType);
         return reply.send(stream);
       } else {
+        reply.header('Accept-Ranges', 'bytes');
+        reply.header('Cache-Control', 'private, max-age=31536000, immutable');
         reply.header('Content-Type', att.mimeType);
         reply.header('Content-Length', att.size);
         return reply.send(fs.createReadStream(att.filePath));
@@ -2123,20 +2172,41 @@ export class AgentHttpServer {
           if (isSoloDoc && !client.isHost) {
             return false;
           }
+          if (client.subscribedDocs.has(docName)) {
+            return true;
+          }
+          // Always deliver lightweight workspace index updates; never flood clients with
+          // unsubscribed boards/notes (critical for iOS WebKit memory ceilings).
           return (
-            client.subscribedDocs.size === 0 ||
-            client.subscribedDocs.has(docName) ||
             docName === DOC_INDEX ||
-            docName.endsWith(`:${DOC_INDEX}`) ||
-            docName.includes('doks-board-') ||
-            docName.includes('doks-note-') ||
-            docName.startsWith('board:') ||
-            docName.includes(':board:') ||
+            docName === `team:${DOC_INDEX}` ||
             docName === `${client.queryScope}:${DOC_INDEX}` ||
-            (client.isHost && docName === `solo:${DOC_INDEX}`) ||
-            docName === `team:${DOC_INDEX}`
+            (client.isHost && docName === `solo:${DOC_INDEX}`)
           );
         };
+
+        // Server-side protocol-level WebSocket ping keeps connections alive across
+        // Cloudflare's ~100s idle timeout even while iOS Safari suspends JS timers in background.
+        let wsAlive = true;
+        socket.on('pong', () => {
+          wsAlive = true;
+        });
+        const wsPingTimer = setInterval(() => {
+          if (socket.readyState !== socket.OPEN) return;
+          if (!wsAlive) {
+            try {
+              socket.terminate();
+            } catch {}
+            return;
+          }
+          wsAlive = false;
+          try {
+            socket.ping();
+          } catch {}
+        }, 25000);
+        if (typeof (wsPingTimer as any).unref === 'function') {
+          (wsPingTimer as any).unref();
+        }
 
         // Forward doc updates to all connected browser clients EXCEPT the sender
         const updateListener = ({ scope: docScope, docName, update, origin }: any) => {
@@ -2189,7 +2259,8 @@ export class AgentHttpServer {
           return name === DOC_INDEX || name === getScopedIndexDocName('team');
         };
 
-        socket.on('message', (raw: Buffer | string) => {
+        socket.on('message', async (raw: Buffer | string) => {
+          wsAlive = true;
           try {
             const text = typeof raw === 'string' ? raw : raw.toString('utf8');
             const msg = decodeMessage(text);
@@ -2205,6 +2276,10 @@ export class AgentHttpServer {
 
             if (msg.type === 'sync') {
               if (!isValidWsDocName(msg.docName)) return;
+              if (this.isRestoring) {
+                await this.restorePromise;
+                if (socket.readyState !== socket.OPEN) return;
+              }
               const data = base64ToUint8Array(msg.data);
 
               // If socket is in read-only viewer mode:
@@ -2282,6 +2357,10 @@ export class AgentHttpServer {
             } else if (msg.type === 'subscribe') {
               // B21: selective subscription with viewer doc-creation guard & subscription cap
               if (isValidWsDocName(msg.docName)) {
+                if (this.isRestoring) {
+                  await this.restorePromise;
+                  if (socket.readyState !== socket.OPEN) return;
+                }
                 if (isViewer && !canViewerAccessDoc(msg.docName)) {
                   return;
                 }
@@ -2311,6 +2390,7 @@ export class AgentHttpServer {
         });
 
         socket.on('close', () => {
+          clearInterval(wsPingTimer);
           activeClients.delete(currentClient);
           this.docManager.off('update', updateListener);
           this.peerService.off('awareness', peerAwarenessListener);

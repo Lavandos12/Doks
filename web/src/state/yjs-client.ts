@@ -196,9 +196,11 @@ export class YjsClient {
       const wsUrl = api.getWsUrl(this.currentScope);
       this.traceOnce('10_ws_init', wsUrl.split('?')[0]);
 
+      let openedOnce = false;
       this.socket = new WebSocket(wsUrl);
 
       this.socket.onopen = () => {
+        openedOnce = true;
         this.isConnected = true;
         this.lastWsActivityAt = Date.now();
         connectionState.value = 'connected';
@@ -259,6 +261,12 @@ export class YjsClient {
           clearInterval(this.pingInterval);
           this.pingInterval = undefined;
         }
+        // If handshake failed before ever opening (e.g. 401 from stale cookie after Render cold restart),
+        // immediately re-verify /api/status so PasswordModal appears instead of hammering /ws.
+        if (!openedOnce && !this.authBlocked && this.fetchStatusNow) {
+          api.clearSessionToken();
+          void this.fetchStatusNow();
+        }
         this.scheduleReconnect();
       };
 
@@ -298,7 +306,8 @@ export class YjsClient {
     // On constrained mobile browsers accessing a live cloud board, skip pre-hydrating
     // stale IndexedDB board blobs so we never flash outdated state or double memory
     // before the live WebSocket sync arrives.
-    const skipMobileCloudBoardCache = isMobile && isCloudHost && docName.includes(':board:');
+    const skipMobileCloudBoardCache =
+      isMobile && isCloudHost && (docName.includes(':board:') || docName.includes('doks-board-'));
     if (!skipMobileCloudBoardCache) {
       loadDocFromIndexedDb(docName, doc);
     }

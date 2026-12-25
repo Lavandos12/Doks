@@ -95,7 +95,8 @@
             var json = JSON.stringify(payloadObj);
             if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
               try {
-                var blob = new Blob([json], { type: 'application/json' });
+                // Use text/plain Blob so iOS Safari / WKWebView never drops beacons on CORS preflight
+                var blob = new Blob([json], { type: 'text/plain;charset=UTF-8' });
                 if (navigator.sendBeacon('/api/diag', blob)) return;
               } catch (e1) {}
             }
@@ -279,12 +280,29 @@
           }, 4000);
         }
 
+        // iOS Safari pagehide beacon (reliable replacement for unload on WebKit)
+        if (isDiag || isIOS) {
+          window.addEventListener('pagehide', function (ev) {
+            window.__DOKS_TRACE__('pagehide', 'persisted=' + (ev && ev.persisted ? '1' : '0') + ',booted=' + (window.__DOKS_BOOTED__ ? '1' : '0'));
+          });
+        }
+
+        // Render Free cold starts can take 20-35s: show a reassuring wake-up hint at 8s,
+        // and only display the hard boot error if scripts still haven't booted after 35s.
         window.setTimeout(function () {
           if (!window.__DOKS_BOOTED__) {
-            window.__DOKS_TRACE__('boot_timeout', '12s_unbooted');
+            var hint = document.getElementById('doks-boot-loader-text');
+            if (hint) hint.textContent = 'Waking up server...';
+            window.__DOKS_TRACE__('boot_slow', '8s_waking');
+          }
+        }, 8000);
+
+        window.setTimeout(function () {
+          if (!window.__DOKS_BOOTED__) {
+            window.__DOKS_TRACE__('boot_timeout', '35s_unbooted');
             window.__DOKS_SHOW_BOOT_ERROR__('Startup timed out while loading browser scripts. Tap Reload or Reset cache to try again.');
           }
-        }, 12000);
+        }, 35000);
       })();
     </script>
     <script>
@@ -401,7 +419,7 @@
     <div id="app">
       <div id="doks-boot-loader" style="position:fixed;top:0;right:0;bottom:0;left:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#090a0f;color:#94a3b8;font-size:14px;padding:24px;text-align:center;">
         <div style="width:28px;height:28px;border:2px solid rgba(139,92,246,0.28);border-top-color:#8b5cf6;border-radius:50%;animation:doksSpin 0.8s linear infinite;"></div>
-        <div>Loading Doks...</div>
+        <div id="doks-boot-loader-text">Loading Doks...</div>
       </div>
     </div>
     <script type="module" src="/src/main.tsx" onerror="window.__DOKS_SHOW_BOOT_ERROR__&&window.__DOKS_SHOW_BOOT_ERROR__('Failed to download application script bundle.')"></script>

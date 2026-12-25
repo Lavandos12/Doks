@@ -171,6 +171,9 @@ export function shouldMountHeavyPdfOnMobile(
   if (!isMobile) return true;
   if (userForcedOpen) return true;
   const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  // Never auto-mount a PDF.js worker + canvas during zoomed-out board overviews,
+  // even if the PDF card itself has large world-space dimensions.
+  if (safeZoom < 0.4) return false;
   const maxScreenDim = Math.max(
     Number.isFinite(nodeWidth) ? nodeWidth : 0,
     Number.isFinite(nodeHeight) ? nodeHeight : 0
@@ -190,11 +193,48 @@ export function shouldMountImageOnMobile(
 ): boolean {
   if (!isMobile) return true;
   const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  if (safeZoom < 0.16) return false;
   const maxScreenDim = Math.max(
     Number.isFinite(nodeWidth) ? nodeWidth : 0,
     Number.isFinite(nodeHeight) ? nodeHeight : 0
   ) * safeZoom;
   return maxScreenDim >= 56;
+}
+
+/**
+ * Limits concurrent full-res decoded <img> elements on constrained mobile browsers (iOS WebKit)
+ * so boards with dozens of screenshots cannot exhaust GPU CGImage memory.
+ * Picks up to `maxDecoded` eligible image nodes closest to the current viewport center.
+ */
+export function selectMobileDecodedImageIds(
+  isMobile: boolean,
+  nodes: ReadonlyArray<{ id: string; type: string; x: number; y: number; w: number; h: number }>,
+  viewportCenterWorldX: number,
+  viewportCenterWorldY: number,
+  zoom: number,
+  maxDecoded = 10
+): Set<string> | null {
+  if (!isMobile) return null; // null = unrestricted on desktop
+  const candidates: Array<{ id: string; distSq: number }> = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (n.type !== 'image') continue;
+    if (!shouldMountImageOnMobile(true, n.w, n.h, zoom)) continue;
+    const cx = n.x + n.w * 0.5;
+    const cy = n.y + n.h * 0.5;
+    const dx = cx - viewportCenterWorldX;
+    const dy = cy - viewportCenterWorldY;
+    candidates.push({ id: n.id, distSq: dx * dx + dy * dy });
+  }
+  if (candidates.length > maxDecoded) {
+    candidates.sort((a, b) => a.distSq - b.distSq);
+    candidates.length = maxDecoded;
+  }
+  const allowed = new Set<string>();
+  for (let i = 0; i < candidates.length; i++) {
+    allowed.add(candidates[i].id);
+  }
+  return allowed;
 }
 
 /**
@@ -217,6 +257,36 @@ export function shouldUseSimplifiedMobileCard(
     Number.isFinite(nodeHeight) ? nodeHeight : 0
   ) * safeZoom;
   return maxScreenDim < 110;
+}
+
+/**
+ * Universal mobile overview LOD for heavy interactive widgets (tables, spreadsheets, checklists,
+ * kanban columns, code blocks, charts) regardless of world-space size when zoomed out (< 26%),
+ * preventing hundreds of nested inputs/SVGs from blowing WebKit's CoreAnimation memory budget.
+ */
+export function shouldUseMobileWidgetLod(
+  isMobile: boolean,
+  zoom: number,
+  isSelected: boolean
+): boolean {
+  if (!isMobile || isSelected) return false;
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  return safeZoom < 0.26;
+}
+
+/**
+ * Renders sticky/text/shape nodes as lightweight static <div> blocks instead of native <textarea>
+ * whenever the node is not actively being edited on mobile, read-only viewer, or locked nodes.
+ * Eliminates iOS WebKit UIScrollView/CALayer backing-store explosion with identical visual appearance.
+ */
+export function shouldRenderStaticTextNode(
+  isMobile: boolean,
+  isViewer: boolean,
+  isEditing: boolean,
+  isLocked: boolean
+): boolean {
+  if (isEditing) return false;
+  return isMobile || isViewer || isLocked;
 }
 
 /**

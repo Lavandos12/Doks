@@ -77,39 +77,50 @@ export class Agent {
     return { heapUsedMb, rssMb, gcTriggered };
   }
 
-  public async start(): Promise<void> {
-    if (this.r2Storage.isConfigured()) {
-      const targetPath = path.join(path.dirname(this.config.statePath), 'r2-restore.json');
-      try {
-        const latestKey = 'doks-latest-snapshot.json';
-        const downloaded = await this.r2Storage.downloadFile(latestKey, targetPath);
-        if (downloaded && fs.existsSync(targetPath)) {
-          const content = fs.readFileSync(targetPath, 'utf8');
-          const data = JSON.parse(content);
-          if (data && typeof data === 'object') {
-            let restoredCount = 0;
-            for (const [docName, b64Update] of Object.entries(data)) {
-              if (typeof b64Update !== 'string' || !b64Update) continue;
-              if (docName.startsWith('solo:') || docName.includes(':solo:')) continue;
-              const update = Buffer.from(b64Update, 'base64');
-              if (update.byteLength > 0) {
-                this.docManager.applyUpdate(docName, new Uint8Array(update), 'r2-restore');
-                restoredCount++;
-              }
-            }
-            if (restoredCount > 0) {
-              console.log(`[R2Storage] Successfully restored ${restoredCount} documents from remote R2/S3 snapshot.`);
+  private async restoreFromR2(): Promise<void> {
+    if (!this.r2Storage.isConfigured()) return;
+    const targetPath = path.join(path.dirname(this.config.statePath), 'r2-restore.json');
+    try {
+      const latestKey = 'doks-latest-snapshot.json';
+      const downloaded = await this.r2Storage.downloadFile(latestKey, targetPath);
+      if (downloaded && fs.existsSync(targetPath)) {
+        const content = fs.readFileSync(targetPath, 'utf8');
+        const data = JSON.parse(content) as Record<string, unknown>;
+        if (data && typeof data === 'object') {
+          let restoredCount = 0;
+          const entries = Object.entries(data);
+          for (let i = 0; i < entries.length; i++) {
+            const [docName, b64Update] = entries[i];
+            delete data[docName];
+            if (typeof b64Update !== 'string' || !b64Update) continue;
+            if (docName.startsWith('solo:') || docName.includes(':solo:')) continue;
+            const update = Buffer.from(b64Update, 'base64');
+            if (update.byteLength > 0) {
+              this.docManager.applyUpdate(docName, new Uint8Array(update), 'r2-restore');
+              restoredCount++;
             }
           }
+          if (restoredCount > 0) {
+            console.log(`[R2Storage] Successfully restored ${restoredCount} documents from remote R2/S3 snapshot.`);
+          }
         }
-      } catch (err) {
-        console.error('[R2Storage] Error restoring from R2:', err);
-      } finally {
-        try {
-          if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
-        } catch {}
       }
+    } catch (err) {
+      console.error('[R2Storage] Error restoring from R2:', err);
+    } finally {
+      try {
+        if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
+      } catch {}
+      this.checkMemoryHealth();
     }
+  }
+
+  public async start(): Promise<void> {
+    // Launch remote S3/R2 snapshot restore without blocking Render port binding.
+    // AgentHttpServer awaits this promise before serving initial WS sync so clients never see an empty board,
+    // while /healthz, index.html, static assets, and /api/auth/login respond immediately during cold starts.
+    const restorePromise = this.restoreFromR2();
+    this.httpServer.setRestorePromise(restorePromise);
 
     await this.peerService.start();
     await this.httpServer.start();

@@ -72,7 +72,8 @@ body, html {
 }
 
 @supports (height: 100dvh) {
-  #app {
+  .modal-backdrop,
+  .doks-modal-backdrop {
     height: 100dvh;
   }
 }
@@ -1989,11 +1990,11 @@ input:focus, select:focus, textarea:focus {
   resize: none !important;
 }
 
-/* Infinite World-Space Vector Layers (never clipped by window dimensions) */
-.edges-layer,
-.ink-layer,
-.miro-ink-layer,
-.canvas-svg-layer {
+/* Infinite World-Space Vector Layers (legacy unbounded fallback; bounded layers supply tight viewBox) */
+.edges-layer:not(.bounded-svg-layer),
+.ink-layer:not(.bounded-svg-layer),
+.miro-ink-layer:not(.bounded-svg-layer),
+.canvas-svg-layer:not(.bounded-svg-layer) {
   position: absolute !important;
   top: 0 !important;
   left: 0 !important;
@@ -2169,9 +2170,41 @@ input:focus, select:focus, textarea:focus {
   overscroll-behavior: contain;
 }
 
-.type-text .node-inline-textarea {
+.type-text .node-inline-textarea,
+.type-text .node-static-text {
   font-size: inherit;
   font-weight: 500;
+}
+
+/* Lightweight static text container used when a sticky/text/shape node is NOT actively edited.
+ * Visually identical to .node-inline-textarea while eliminating native iOS UIScrollView/CALayer allocations. */
+.node-static-text {
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  padding: 8px 10px;
+  font-family: var(--font-family);
+  font-size: 0.9rem;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: break-word;
+  overflow: hidden;
+  box-sizing: border-box;
+  user-select: none;
+  pointer-events: none;
+}
+
+.node-static-text.is-placeholder {
+  opacity: 0.45;
+}
+
+.shape-static-text {
+  width: 100%;
+  max-height: 100%;
+  padding: 4px 6px;
 }
 
 /* Node Resize Handle */
@@ -9376,6 +9409,8 @@ html, body, #app, .app-layout {
  * Eliminates CALayer / UIScrollView backing-store explosion on unselected cards,
  * disables expensive offscreen shadow/filter/backdrop-filter passes, and keeps
  * WebKit tabs well below the ~150-220MB Jetsam kill threshold. */
+html.doks-mobile-lite .board-transform-layer,
+html.doks-mobile-lite .remote-cursor-pointer,
 .doks-mobile-lite .board-transform-layer,
 .doks-mobile-lite .remote-cursor-pointer {
   will-change: auto !important;
@@ -9383,10 +9418,16 @@ html, body, #app, .app-layout {
   text-rendering: auto !important;
 }
 
+html.doks-mobile-lite .board-node-box,
+html.doks-mobile-lite .board-node-box.type-image,
+html.doks-mobile-lite .board-node-box.selected,
 .doks-mobile-lite .board-node-box {
   box-shadow: none !important;
 }
 
+html.doks-mobile-lite .board-node-box svg,
+html.doks-mobile-lite .board-node-box svg *,
+html.doks-mobile-lite .chart-svg-render,
 .doks-mobile-lite .board-node-box svg,
 .doks-mobile-lite .board-node-box svg *,
 .doks-mobile-lite .chart-svg-render {
@@ -9398,57 +9439,102 @@ html, body, #app, .app-layout {
 .doks-mobile-lite .board-node-box:not(.selected) .note-card-content-view,
 .doks-mobile-lite .board-node-box:not(.selected) .node-doc-page-container,
 .doks-mobile-lite .board-node-box:not(.selected) .node-table-wrapper,
+.doks-mobile-lite .board-node-box:not(.selected) .node-table-grid,
 .doks-mobile-lite .board-node-box:not(.selected) .excel-grid-scroll-area,
+.doks-mobile-lite .board-node-box:not(.selected) .checklist-items-scroll,
 .doks-mobile-lite .board-node-box:not(.selected) .checklist-items-list,
+.doks-mobile-lite .board-node-box:not(.selected) .kanban-cards-area,
 .doks-mobile-lite .board-node-box:not(.selected) .kanban-board-columns,
 .doks-mobile-lite .board-node-box:not(.selected) .code-textarea-editor,
+.doks-mobile-lite .board-node-box:not(.selected) .chart-data-editor,
+.doks-mobile-lite .board-node-box:not(.selected) .node-inline-textarea,
+.doks-mobile-lite .board-node-box:not(.selected) .shape-inline-textarea,
 .doks-mobile-lite .board-node-box:not(.selected) .node-file-reader-body {
   overflow: hidden !important;
+  overflow-x: hidden !important;
+  overflow-y: hidden !important;
   -webkit-overflow-scrolling: auto !important;
 }
 
-/* Disable backdrop blur across all floating UI chrome & modals on constrained mobile */
-.doks-mobile-lite *,
-.doks-mobile-lite *::before,
-.doks-mobile-lite *::after {
+html.doks-mobile-lite .modal-card input:not([type="checkbox"]):not([type="radio"]),
+html.doks-mobile-lite .modal-card select,
+html.doks-mobile-lite .modal-card textarea,
+html.doks-mobile-lite .doks-modal-dialog input:not([type="checkbox"]):not([type="radio"]),
+html.doks-mobile-lite .doks-modal-dialog select,
+html.doks-mobile-lite .doks-modal-dialog textarea {
+  font-size: 16px !important;
+}
+
+/* Disable backdrop blur across all floating UI chrome & modals on constrained mobile (high specificity) */
+html.doks-mobile-lite *,
+html.doks-mobile-lite *::before,
+html.doks-mobile-lite *::after,
+html.doks-mobile-lite .liquid-glass-surface,
+html.doks-mobile-lite .modal-backdrop,
+html.doks-mobile-lite .doks-modal-backdrop,
+html.doks-mobile-lite .ai-export-modal-overlay,
+html.doks-mobile-lite .miro-flyout-panel,
+html.doks-mobile-lite .miro-widgets-flyout,
+html.doks-mobile-lite .network-popover-backdrop,
+html.doks-mobile-lite .bridge-viewer-banner,
+html.doks-mobile-lite .doks-floating-inspector {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
 
 @supports (-webkit-touch-callout: none) {
-  .board-transform-layer,
-  .remote-cursor-pointer {
+  html .board-transform-layer,
+  html .remote-cursor-pointer {
     will-change: auto !important;
     backface-visibility: visible !important;
     text-rendering: auto !important;
   }
 
-  .board-node-box {
+  html .board-node-box,
+  html .board-node-box.type-image,
+  html .board-node-box.selected {
     box-shadow: none !important;
   }
 
-  .board-node-box svg,
-  .board-node-box svg *,
-  .chart-svg-render {
+  html .board-node-box svg,
+  html .board-node-box svg *,
+  html .chart-svg-render {
     filter: none !important;
   }
 
-  .board-node-box:not(.selected) .scrollable-card-content,
-  .board-node-box:not(.selected) .note-card-content-view,
-  .board-node-box:not(.selected) .node-doc-page-container,
-  .board-node-box:not(.selected) .node-table-wrapper,
-  .board-node-box:not(.selected) .excel-grid-scroll-area,
-  .board-node-box:not(.selected) .checklist-items-list,
-  .board-node-box:not(.selected) .kanban-board-columns,
-  .board-node-box:not(.selected) .code-textarea-editor,
-  .board-node-box:not(.selected) .node-file-reader-body {
+  html .board-node-box:not(.selected) .scrollable-card-content,
+  html .board-node-box:not(.selected) .note-card-content-view,
+  html .board-node-box:not(.selected) .node-doc-page-container,
+  html .board-node-box:not(.selected) .node-table-wrapper,
+  html .board-node-box:not(.selected) .node-table-grid,
+  html .board-node-box:not(.selected) .excel-grid-scroll-area,
+  html .board-node-box:not(.selected) .checklist-items-scroll,
+  html .board-node-box:not(.selected) .checklist-items-list,
+  html .board-node-box:not(.selected) .kanban-cards-area,
+  html .board-node-box:not(.selected) .kanban-board-columns,
+  html .board-node-box:not(.selected) .code-textarea-editor,
+  html .board-node-box:not(.selected) .chart-data-editor,
+  html .board-node-box:not(.selected) .node-inline-textarea,
+  html .board-node-box:not(.selected) .shape-inline-textarea,
+  html .board-node-box:not(.selected) .node-file-reader-body {
     overflow: hidden !important;
+    overflow-x: hidden !important;
+    overflow-y: hidden !important;
     -webkit-overflow-scrolling: auto !important;
   }
 
-  *,
-  *::before,
-  *::after {
+  html *,
+  html *::before,
+  html *::after,
+  html .liquid-glass-surface,
+  html .modal-backdrop,
+  html .doks-modal-backdrop,
+  html .ai-export-modal-overlay,
+  html .miro-flyout-panel,
+  html .miro-widgets-flyout,
+  html .network-popover-backdrop,
+  html .bridge-viewer-banner,
+  html .doks-floating-inspector {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
   }

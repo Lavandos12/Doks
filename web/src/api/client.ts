@@ -47,6 +47,7 @@ export interface AgentStatusResponse {
   bridge?: any;
   passwordRequired?: boolean;
   authenticated?: boolean;
+  restoring?: boolean;
 }
 
 export type StatusResponse = AgentStatusResponse;
@@ -114,7 +115,7 @@ class ApiClient {
   }
 
   public async ensureAuthenticated(): Promise<string> {
-    if (this.sessionToken) return this.sessionToken;
+    if (this.sessionToken && this.lastStatus) return this.sessionToken;
     if (this.tokenPromise) return this.tokenPromise;
 
     this.tokenPromise = (async () => {
@@ -132,17 +133,22 @@ class ApiClient {
             cache: 'no-store',
             headers
           },
-          10000
+          25000
         );
 
         if (res.ok) {
           const data: AgentStatusResponse = await res.json();
           this.lastStatus = data;
-          if (data.token) {
+          if (data.passwordRequired && !data.authenticated) {
+            // Drop stale cookie token (e.g. after Render Free cold restart or password rotation)
+            this.sessionToken = '';
+          } else if (data.token) {
             this.sessionToken = data.token;
           }
         }
-        this.extractCookieToken();
+        if (!this.lastStatus || this.lastStatus.authenticated || !this.lastStatus.passwordRequired) {
+          this.extractCookieToken();
+        }
       } catch (err) {
         console.warn('[ApiClient] Failed to bootstrap session token:', err);
       } finally {
@@ -152,6 +158,11 @@ class ApiClient {
     })();
 
     return this.tokenPromise;
+  }
+
+  public clearSessionToken(): void {
+    this.sessionToken = '';
+    this.lastStatus = null;
   }
 
   public getLastStatus(): AgentStatusResponse | null {
@@ -245,12 +256,16 @@ class ApiClient {
         cache: 'no-store',
         headers
       },
-      10000
+      25000
     );
     if (!res.ok) throw new Error(`Status request failed (${res.status} ${res.statusText || 'Error'})`);
     const data: AgentStatusResponse = await res.json();
     this.lastStatus = data;
-    if (data.token) this.sessionToken = data.token;
+    if (data.passwordRequired && !data.authenticated) {
+      this.sessionToken = '';
+    } else if (data.token) {
+      this.sessionToken = data.token;
+    }
     return data;
   }
 

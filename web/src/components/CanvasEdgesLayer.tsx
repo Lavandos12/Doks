@@ -45,6 +45,8 @@ interface Props {
   edges: CanvasEdgeModel[];
   selectedEdgeId: string | null;
   viewportZoom?: number;
+  viewportBounds?: { left: number; top: number; right: number; bottom: number } | null;
+  isMobile?: boolean;
   readOnly?: boolean;
   /** Keep false when BoardCanvas renders EdgeInspectorBar in clamped screen space */
   renderInspectorInline?: boolean;
@@ -340,6 +342,8 @@ export const CanvasEdgesLayer: FunctionComponent<Props> = ({
   edges,
   selectedEdgeId,
   viewportZoom,
+  viewportBounds,
+  isMobile = false,
   readOnly,
   renderInspectorInline = false,
   onSelectEdge,
@@ -360,89 +364,117 @@ export const CanvasEdgesLayer: FunctionComponent<Props> = ({
       nodesMap.has(edge.toNode)
   );
 
+  // Precompute geometry, cull off-screen edges, and derive a tight bounded SVG box so
+  // iOS WebKit never hits 1px overflow:visible paint-bounds / CALayer explosions.
+  const preparedEdges: Array<{
+    edge: CanvasEdgeModel;
+    p1: { x: number; y: number };
+    p2: { x: number; y: number };
+    path: string;
+    labelX: number;
+    labelY: number;
+    startAngle: number;
+    endAngle: number;
+  }> = [];
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (let i = 0; i < validEdges.length; i++) {
+    const edge = validEdges[i];
+    const fromNode = nodesMap.get(edge.fromNode);
+    const toNode = nodesMap.get(edge.toNode);
+    if (!fromNode || !toNode) continue;
+
+    const side1: PortSide = edge.fromSide || 'right';
+    const side2: PortSide = edge.toSide || 'left';
+    const p1 = getPortCoordinates(fromNode, side1);
+    const p2 = getPortCoordinates(toNode, side2);
+
+    const isSelected = selectedEdgeId === edge.id;
+    const curvePad = Math.min(480, Math.max(120, Math.hypot(p2.x - p1.x, p2.y - p1.y) * 0.45));
+    const eMinX = Math.min(p1.x, p2.x) - curvePad;
+    const eMaxX = Math.max(p1.x, p2.x) + curvePad;
+    const eMinY = Math.min(p1.y, p2.y) - curvePad;
+    const eMaxY = Math.max(p1.y, p2.y) + curvePad;
+
+    if (
+      viewportBounds &&
+      !isSelected &&
+      editingLabelEdgeId !== edge.id &&
+      (eMaxX < viewportBounds.left ||
+        eMinX > viewportBounds.right ||
+        eMaxY < viewportBounds.top ||
+        eMinY > viewportBounds.bottom)
+    ) {
+      continue;
+    }
+
+    const curveType: EdgeCurveType = edge.curveType || 'bezier';
+    const { path, labelX, labelY } = buildEdgeSvgPath(
+      p1.x,
+      p1.y,
+      side1,
+      p2.x,
+      p2.y,
+      side2,
+      curveType
+    );
+    const { startAngle, endAngle } = getEdgeEndpointAngles(
+      p1.x,
+      p1.y,
+      side1,
+      p2.x,
+      p2.y,
+      side2,
+      curveType as any
+    );
+
+    minX = Math.min(minX, eMinX, labelX - 110);
+    maxX = Math.max(maxX, eMaxX, labelX + 110);
+    minY = Math.min(minY, eMinY, labelY - 32);
+    maxY = Math.max(maxY, eMaxY, labelY + 32);
+
+    preparedEdges.push({ edge, p1, p2, path, labelX, labelY, startAngle, endAngle });
+  }
+
+  if (preparedEdges.length === 0 && !renderInspectorInline) {
+    return null;
+  }
+
+  const svgX = Number.isFinite(minX) ? Math.floor(minX) : 0;
+  const svgY = Number.isFinite(minY) ? Math.floor(minY) : 0;
+  const svgW = Number.isFinite(maxX) ? Math.max(1, Math.ceil(maxX - svgX)) : 1;
+  const svgH = Number.isFinite(maxY) ? Math.max(1, Math.ceil(maxY - svgY)) : 1;
+  const safeZoom = viewportZoom ?? 1;
+  const allowForeignObjectLabels = !isMobile || safeZoom >= 0.25;
+
   return (
     <Fragment>
+      {preparedEdges.length > 0 && (
       <svg
-        className="doks-edges-svg-layer canvas-svg-layer"
+        className="doks-edges-svg-layer canvas-svg-layer bounded-svg-layer"
+        width={svgW}
+        height={svgH}
+        viewBox={`${svgX} ${svgY} ${svgW} ${svgH}`}
         style={{
           position: 'absolute',
-          inset: 0,
-          width: '100%',
-          height: '100%',
-          overflow: 'visible',
+          left: `${svgX}px`,
+          top: `${svgY}px`,
+          width: `${svgW}px`,
+          height: `${svgH}px`,
+          overflow: 'hidden',
           pointerEvents: 'none',
           zIndex: 12,
         }}
       >
-        <defs>
-          {validEdges.map((edge) => {
-            const strokeColor = edge.color || DEFAULT_EDGE_COLOR;
-            return (
-              <Fragment key={`markers-${edge.id}`}>
-                <marker
-                  id={`arrow-end-${edge.id}`}
-                  viewBox="0 0 12 12"
-                  refX="10"
-                  refY="6"
-                  markerWidth="8"
-                  markerHeight="8"
-                  orient="auto-start-reverse"
-                >
-                  <path d="M 0 1 L 10 6 L 0 11 z" fill={strokeColor} />
-                </marker>
-                <marker
-                  id={`arrow-start-${edge.id}`}
-                  viewBox="0 0 12 12"
-                  refX="2"
-                  refY="6"
-                  markerWidth="8"
-                  markerHeight="8"
-                  orient="auto"
-                >
-                  <path d="M 10 1 L 0 6 L 10 11 z" fill={strokeColor} />
-                </marker>
-                {/* Legacy marker aliases */}
-                <marker
-                  id={`arrow-${edge.id}`}
-                  viewBox="0 0 12 12"
-                  refX="10"
-                  refY="6"
-                  markerWidth="8"
-                  markerHeight="8"
-                  orient="auto-start-reverse"
-                >
-                  <path d="M 0 1 L 10 6 L 0 11 z" fill={strokeColor} />
-                </marker>
-              </Fragment>
-            );
-          })}
-        </defs>
-
-        {validEdges.map((edge) => {
-          const fromNode = nodesMap.get(edge.fromNode);
-          const toNode = nodesMap.get(edge.toNode);
-          if (!fromNode || !toNode) return null;
-
-          const side1: PortSide = edge.fromSide || 'right';
-          const side2: PortSide = edge.toSide || 'left';
-          const p1 = getPortCoordinates(fromNode, side1);
-          const p2 = getPortCoordinates(toNode, side2);
-
-          const curveType: EdgeCurveType = edge.curveType || 'bezier';
-          const { path, labelX, labelY } = buildEdgeSvgPath(
-            p1.x,
-            p1.y,
-            side1,
-            p2.x,
-            p2.y,
-            side2,
-            curveType
-          );
-
+        {preparedEdges.map(({ edge, p1, p2, path, labelX, labelY, startAngle, endAngle }) => {
           const isSelected = selectedEdgeId === edge.id;
           const strokeColor = edge.color || DEFAULT_EDGE_COLOR;
           const strokeWidth = edge.thickness || 2;
-          const edgeMetrics = computeEdgeZoomMetrics(viewportZoom ?? 1, strokeWidth);
+          const edgeMetrics = computeEdgeZoomMetrics(safeZoom, strokeWidth);
           const arrowLen = Math.max(12, 10 + strokeWidth);
           const arrowWidth = Math.max(6, 5 + strokeWidth * 0.5);
           const dashArray =
@@ -453,15 +485,6 @@ export const CanvasEdgesLayer: FunctionComponent<Props> = ({
               : undefined;
 
           const dir = edge.direction || 'forward';
-          const { startAngle, endAngle } = getEdgeEndpointAngles(
-            p1.x,
-            p1.y,
-            side1,
-            p2.x,
-            p2.y,
-            side2,
-            curveType as any
-          );
 
           return (
             <g
@@ -471,30 +494,29 @@ export const CanvasEdgesLayer: FunctionComponent<Props> = ({
               className={isSelected ? 'doks-edge-group canvas-edge-group is-selected' : 'doks-edge-group canvas-edge-group'}
             >
               {/* Zoom-compensated transparent hit-target so clicking the arrow is effortless at any zoom */}
-              <path
-                d={path}
-                fill="none"
-                stroke="rgba(0,0,0,0.001)"
-                strokeWidth={edgeMetrics.hitStrokeWidth}
-                className="canvas-edge-hit-area"
-                style={{ pointerEvents: readOnly ? 'none' : 'stroke', cursor: readOnly ? 'default' : 'pointer' }}
-                onMouseDown={(e: MouseEvent) => {
-                  if (readOnly) return;
-                  e.stopPropagation();
-                  onSelectEdge(edge.id);
-                }}
-                onClick={(e: MouseEvent) => {
-                  if (readOnly) return;
-                  e.stopPropagation();
-                  onSelectEdge(edge.id);
-                }}
-                onDblClick={(e: MouseEvent) => {
-                  if (readOnly) return;
-                  e.stopPropagation();
-                  onSelectEdge(edge.id);
-                  setEditingLabelEdgeId(edge.id);
-                }}
-              />
+              {!readOnly && (
+                <path
+                  d={path}
+                  fill="none"
+                  stroke="rgba(0,0,0,0.001)"
+                  strokeWidth={edgeMetrics.hitStrokeWidth}
+                  className="canvas-edge-hit-area"
+                  style={{ pointerEvents: 'stroke', cursor: 'pointer' }}
+                  onMouseDown={(e: MouseEvent) => {
+                    e.stopPropagation();
+                    onSelectEdge(edge.id);
+                  }}
+                  onClick={(e: MouseEvent) => {
+                    e.stopPropagation();
+                    onSelectEdge(edge.id);
+                  }}
+                  onDblClick={(e: MouseEvent) => {
+                    e.stopPropagation();
+                    onSelectEdge(edge.id);
+                    setEditingLabelEdgeId(edge.id);
+                  }}
+                />
+              )}
               {/* Selection glow halo when selected (matches edge's own color & zoom-proportional thickness) */}
               {isSelected && (
                 <path
@@ -518,7 +540,10 @@ export const CanvasEdgesLayer: FunctionComponent<Props> = ({
                 strokeLinecap="round"
                 strokeLinejoin="round"
                 className={`canvas-edge-path ${isSelected ? 'selected' : ''} ${edge.style === 'animated' ? 'animated' : ''}`}
-                style={{ pointerEvents: 'none', transition: 'stroke 120ms ease, stroke-width 120ms ease' }}
+                style={{
+                  pointerEvents: 'none',
+                  transition: isMobile ? 'none' : 'stroke 120ms ease, stroke-width 120ms ease'
+                }}
               />
               {/* Solid SVG triangle polygon arrowheads (guaranteed to render in all browsers) */}
               {(dir === 'forward' || dir === 'both') && (
@@ -526,7 +551,7 @@ export const CanvasEdgesLayer: FunctionComponent<Props> = ({
                   points={computeArrowheadPolygon(p2.x, p2.y, endAngle, arrowLen, arrowWidth)}
                   fill={strokeColor}
                   className="canvas-edge-arrowhead"
-                  style={{ pointerEvents: 'none', transition: 'fill 120ms ease' }}
+                  style={{ pointerEvents: 'none', transition: isMobile ? 'none' : 'fill 120ms ease' }}
                 />
               )}
               {dir === 'both' && (
@@ -534,7 +559,7 @@ export const CanvasEdgesLayer: FunctionComponent<Props> = ({
                   points={computeArrowheadPolygon(p1.x, p1.y, startAngle, arrowLen, arrowWidth)}
                   fill={strokeColor}
                   className="canvas-edge-arrowhead"
-                  style={{ pointerEvents: 'none', transition: 'fill 120ms ease' }}
+                  style={{ pointerEvents: 'none', transition: isMobile ? 'none' : 'fill 120ms ease' }}
                 />
               )}
               {/* Endpoint handles when selected (constant screen-space radius) */}
@@ -572,64 +597,79 @@ export const CanvasEdgesLayer: FunctionComponent<Props> = ({
                   />
                 </Fragment>
               )}
-              {/* Edge text label */}
+              {/* Edge text label (avoid foreignObject inside scaled mobile overview where WebKit leaks CALayers) */}
               {(edge.label || (!readOnly && editingLabelEdgeId === edge.id)) && (
-                <foreignObject
-                  x={labelX - 90}
-                  y={labelY - 16}
-                  width={180}
-                  height={32}
-                  style={{ overflow: 'visible', pointerEvents: readOnly ? 'none' : 'auto' }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center' }}>
-                    {!readOnly && editingLabelEdgeId === edge.id ? (
-                      <input
-                        autoFocus
-                        className="edge-label-input doks-edge-label-input"
-                        value={edge.label || ''}
-                        placeholder="Label..."
-                        onClick={(e: MouseEvent) => e.stopPropagation()}
-                        onMouseDown={(e: MouseEvent) => e.stopPropagation()}
-                        onInput={(e: Event) => {
-                          onUpdateEdge(edge.id, { label: (e.target as HTMLInputElement).value });
-                        }}
-                        onKeyDown={(e: KeyboardEvent) => {
-                          e.stopPropagation();
-                          if (e.key === 'Enter' || e.key === 'Escape') {
+                allowForeignObjectLabels || editingLabelEdgeId === edge.id ? (
+                  <foreignObject
+                    x={labelX - 90}
+                    y={labelY - 16}
+                    width={180}
+                    height={32}
+                    style={{ overflow: 'visible', pointerEvents: readOnly ? 'none' : 'auto' }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center' }}>
+                      {!readOnly && editingLabelEdgeId === edge.id ? (
+                        <input
+                          autoFocus
+                          className="edge-label-input doks-edge-label-input"
+                          value={edge.label || ''}
+                          placeholder="Label..."
+                          onClick={(e: MouseEvent) => e.stopPropagation()}
+                          onMouseDown={(e: MouseEvent) => e.stopPropagation()}
+                          onInput={(e: Event) => {
+                            onUpdateEdge(edge.id, { label: (e.target as HTMLInputElement).value });
+                          }}
+                          onKeyDown={(e: KeyboardEvent) => {
+                            e.stopPropagation();
+                            if (e.key === 'Enter' || e.key === 'Escape') {
+                              onUpdateEdge(edge.id, { label: (e.target as HTMLInputElement).value.trim() });
+                              setEditingLabelEdgeId(null);
+                            }
+                          }}
+                          onBlur={(e: FocusEvent) => {
                             onUpdateEdge(edge.id, { label: (e.target as HTMLInputElement).value.trim() });
                             setEditingLabelEdgeId(null);
-                          }
-                        }}
-                        onBlur={(e: FocusEvent) => {
-                          onUpdateEdge(edge.id, { label: (e.target as HTMLInputElement).value.trim() });
-                          setEditingLabelEdgeId(null);
-                        }}
-                      />
-                    ) : (
-                      <span
-                        className="edge-text-label doks-edge-label-pill"
-                        style={{ borderColor: strokeColor, cursor: readOnly ? 'default' : 'pointer' }}
-                        onMouseDown={(e: MouseEvent) => {
-                          if (readOnly) return;
-                          e.stopPropagation();
-                          onSelectEdge(edge.id);
-                        }}
-                        onDblClick={(e: MouseEvent) => {
-                          if (readOnly) return;
-                          e.stopPropagation();
-                          setEditingLabelEdgeId(edge.id);
-                        }}
-                      >
-                        {edge.label}
-                      </span>
-                    )}
-                  </div>
-                </foreignObject>
+                          }}
+                        />
+                      ) : (
+                        <span
+                          className="edge-text-label doks-edge-label-pill"
+                          style={{ borderColor: strokeColor, cursor: readOnly ? 'default' : 'pointer' }}
+                          onMouseDown={(e: MouseEvent) => {
+                            if (readOnly) return;
+                            e.stopPropagation();
+                            onSelectEdge(edge.id);
+                          }}
+                          onDblClick={(e: MouseEvent) => {
+                            if (readOnly) return;
+                            e.stopPropagation();
+                            setEditingLabelEdgeId(edge.id);
+                          }}
+                        >
+                          {edge.label}
+                        </span>
+                      )}
+                    </div>
+                  </foreignObject>
+                ) : edge.label ? (
+                  <text
+                    x={labelX}
+                    y={labelY}
+                    fill="#e2e8f0"
+                    fontSize="12"
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    style={{ pointerEvents: 'none' }}
+                  >
+                    {edge.label.slice(0, 28)}
+                  </text>
+                ) : null
               )}
             </g>
           );
         })}
       </svg>
+      )}
 
       {/* Legacy optional inline inspector if used standalone outside BoardCanvas */}
       {renderInspectorInline && selectedEdgeId && !readOnly && (() => {

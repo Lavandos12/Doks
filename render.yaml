@@ -5,6 +5,7 @@ services:
     dockerfilePath: Dockerfile
     plan: free
     region: oregon
+    healthCheckPath: /healthz
     envVars:
       - key: PORT
         value: 10000

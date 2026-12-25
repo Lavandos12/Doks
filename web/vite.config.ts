@@ -12,16 +12,24 @@ const targetPort = process.env.DOKS_WEB_PORT || '4780';
  *   script fetch/parse failure triggers the visible recovery screen instead of a blank page.
  */
 function iosWebKitHtmlLoaderPlugin(): Plugin {
+  const onErrorAttr =
+    'onerror="window.__DOKS_SHOW_BOOT_ERROR__&&window.__DOKS_SHOW_BOOT_ERROR__(\'Failed to load application module.\')"';
   return {
     name: 'doks-ios-webkit-html-loader',
-    transformIndexHtml(html) {
-      return html
-        .replace(/<link rel="stylesheet"\s+crossorigin\s+href="(\/assets\/[^"]+)">/g, '<link rel="stylesheet" href="$1">')
-        .replace(/<link rel="modulepreload"\s+crossorigin\s+href="(\/assets\/[^"]+)">/g, '<link rel="modulepreload" href="$1">')
-        .replace(
-          /<script type="module"\s+crossorigin\s+src="(\/assets\/[^"]+)"><\/script>/g,
-          '<script type="module" src="$1" onerror="window.__DOKS_SHOW_BOOT_ERROR__&&window.__DOKS_SHOW_BOOT_ERROR__(\'Failed to load application module.\')"></script>'
-        );
+    transformIndexHtml: {
+      order: 'post',
+      handler(html) {
+        return html
+          .replace(/<link\b([^>]*href="\/assets\/[^"]+"[^>]*)>/gi, (tag) =>
+            tag.replace(/\s+crossorigin(?:="[^"]*")?/gi, '')
+          )
+          .replace(/<script\b([^>]*src="\/assets\/[^"]+"[^>]*)><\/script>/gi, (_match, rawAttrs: string) => {
+            const cleaned = rawAttrs
+              .replace(/\s+crossorigin(?:="[^"]*")?/gi, '')
+              .replace(/\s+onerror="[^"]*"/gi, '');
+            return `<script${cleaned} ${onErrorAttr}></script>`;
+          });
+      }
     }
   };
 }
@@ -47,7 +55,7 @@ export default defineConfig({
     alias: {
       '@doks/shared': path.resolve(__dirname, '../shared/src/index.ts')
     },
-    dedupe: ['yjs', 'lib0', 'preact', '@preact/signals']
+    dedupe: ['yjs', 'lib0', 'preact', '@preact/signals', '@preact/signals-core']
   },
   build: {
     target: ['es2020', 'safari15'],

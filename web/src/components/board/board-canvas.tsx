@@ -110,9 +110,12 @@ import {
 import {
   getMobileSafeTextRendering,
   isConstrainedMobileBrowser,
+  selectMobileDecodedImageIds,
   shouldInlineFileDataUrl,
   shouldMountHeavyPdfOnMobile,
   shouldMountImageOnMobile,
+  shouldRenderStaticTextNode,
+  shouldUseMobileWidgetLod,
   shouldUseSimplifiedMobileCard
 } from '../../utils/mobileMemory.js';
 import { useCanvasDropZone } from '../../hooks/useCanvasDropZone.js';
@@ -672,7 +675,8 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     color: string,
     baseWidth: number,
     mode: 'pen' | 'brush' | 'highlighter',
-    points?: Point[]
+    points?: Point[],
+    isMobile = false
   ) => {
     if (mode === 'brush') {
       const brushD = points && points.length > 1 ? buildCalligraphicBrushPath(points, baseWidth) : null;
@@ -745,7 +749,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
             opacity: 0.35,
             strokeLinecap: 'butt',
             strokeLinejoin: 'round',
-            mixBlendMode: 'screen'
+            ...(isMobile ? {} : { mixBlendMode: 'screen' as const })
           }}
         />
       );
@@ -1116,24 +1120,30 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
   const [containerSize, setContainerSize] = useState({ width: window.innerWidth, height: window.innerHeight });
 
   useEffect(() => {
-    const updateSize = () => {
+    let sizeRaf: number | null = null;
+    const applySize = () => {
+      sizeRaf = null;
       if (containerRef.current) {
-        setContainerSize({
-          width: containerRef.current.clientWidth || window.innerWidth,
-          height: containerRef.current.clientHeight || window.innerHeight
-        });
+        const nextW = containerRef.current.clientWidth || window.innerWidth;
+        const nextH = containerRef.current.clientHeight || window.innerHeight;
+        setContainerSize((prev) => (prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }));
       }
+    };
+    const updateSize = () => {
+      if (sizeRaf !== null) return;
+      sizeRaf = requestAnimationFrame(applySize);
     };
     const handleOrientation = () => {
       updateSize();
       setTimeout(updateSize, 120);
       setTimeout(updateSize, 320);
     };
-    updateSize();
+    applySize();
     window.addEventListener('resize', updateSize);
     window.addEventListener('orientationchange', handleOrientation);
     window.visualViewport?.addEventListener('resize', updateSize);
     return () => {
+      if (sizeRaf !== null) cancelAnimationFrame(sizeRaf);
       window.removeEventListener('resize', updateSize);
       window.removeEventListener('orientationchange', handleOrientation);
       window.visualViewport?.removeEventListener('resize', updateSize);
@@ -1352,15 +1362,23 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
 
   const isMobileMemoryConstrained = useMemo(() => isConstrainedMobileBrowser(), []);
 
+  const viewportWorldBounds = useMemo(() => {
+    const safeZoom = viewport.zoom > 0 ? viewport.zoom : 1;
+    const marginX = (containerSize.width / safeZoom) * 0.25;
+    const marginY = (containerSize.height / safeZoom) * 0.25;
+    const left = -viewport.x / safeZoom - marginX;
+    const top = -viewport.y / safeZoom - marginY;
+    const right = left + containerSize.width / safeZoom + 2 * marginX;
+    const bottom = top + containerSize.height / safeZoom + 2 * marginY;
+    const centerX = (-viewport.x + containerSize.width * 0.5) / safeZoom;
+    const centerY = (-viewport.y + containerSize.height * 0.5) / safeZoom;
+    return { left, top, right, bottom, centerX, centerY };
+  }, [viewport, containerSize]);
+
   const visibleNodes = useMemo(() => {
     const cullThreshold = isMobileMemoryConstrained ? 6 : 40;
     if (nodesList.length < cullThreshold) return nodesList;
-    const marginX = (containerSize.width / viewport.zoom) * 0.25;
-    const marginY = (containerSize.height / viewport.zoom) * 0.25;
-    const left = -viewport.x / viewport.zoom - marginX;
-    const top = -viewport.y / viewport.zoom - marginY;
-    const right = left + (containerSize.width / viewport.zoom) + 2 * marginX;
-    const bottom = top + (containerSize.height / viewport.zoom) + 2 * marginY;
+    const { left, top, right, bottom } = viewportWorldBounds;
 
     return nodesList.filter((n) => {
       if (selectedNodeIds.has(n.id) || editingNodeId === n.id || Boolean(dragState?.initialPositions.has(n.id))) {
@@ -1369,9 +1387,46 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       const live = nodeLookup.get(n.id) || n;
       return live.x + live.w >= left && live.x <= right && live.y + live.h >= top && live.y <= bottom;
     });
-  }, [nodesList, nodeLookup, viewport, containerSize, selectedNodeIds, editingNodeId, dragState]);
+  }, [nodesList, nodeLookup, viewportWorldBounds, isMobileMemoryConstrained, selectedNodeIds, editingNodeId, dragState]);
   const visibleNodesRef = useRef<BoardNodeData[]>(visibleNodes);
   visibleNodesRef.current = visibleNodes;
+
+  const mobileAllowedImageIds = useMemo(
+    () =>
+      selectMobileDecodedImageIds(
+        isMobileMemoryConstrained,
+        visibleNodes,
+        viewportWorldBounds.centerX,
+        viewportWorldBounds.centerY,
+        viewport.zoom,
+        10
+      ),
+    [isMobileMemoryConstrained, visibleNodes, viewportWorldBounds.centerX, viewportWorldBounds.centerY, viewport.zoom]
+  );
+
+  const tracedBoardSyncRef = useRef<string>('');
+  useEffect(() => {
+    if (nodesList.length === 0 || tracedBoardSyncRef.current === boardId) return;
+    tracedBoardSyncRef.current = boardId;
+    if (typeof window !== 'undefined' && typeof (window as any).__DOKS_TRACE__ === 'function') {
+      let imgCount = 0;
+      let pdfCount = 0;
+      for (let i = 0; i < nodesList.length; i++) {
+        const n = nodesList[i];
+        if (n.type === 'image') imgCount++;
+        else if ((n.fileName || '').toLowerCase().endsWith('.pdf')) pdfCount++;
+      }
+      (window as any).__DOKS_TRACE__(
+        '12_board_nodes',
+        `n=${nodesList.length},vis=${visibleNodes.length},img=${imgCount},pdf=${pdfCount},e=${edgesList.length},z=${viewport.zoom.toFixed(2)}`
+      );
+      requestAnimationFrame(() => {
+        if (typeof (window as any).__DOKS_TRACE__ === 'function') {
+          (window as any).__DOKS_TRACE__('13_first_paint', `z=${viewportRef.current.zoom.toFixed(2)}`);
+        }
+      });
+    }
+  }, [boardId, nodesList, visibleNodes.length, edgesList.length, viewport.zoom]);
 
   // Sync Yjs docs and setup Awareness
   useEffect(() => {
@@ -2059,13 +2114,33 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
     return () => window.removeEventListener('wheel', preventBrowserZoom);
   }, []);
 
-  // Attach canvas container wheel listener with { passive: false } for reliable e.preventDefault()
+  // Attach canvas container wheel & touch listeners with { passive: false } for reliable e.preventDefault() on iOS Safari
+  const handleTouchStartRef = useRef(handleTouchStart);
+  handleTouchStartRef.current = handleTouchStart;
+  const handleTouchMoveRef = useRef(handleTouchMove);
+  handleTouchMoveRef.current = handleTouchMove;
+  const handleTouchEndRef = useRef(handleTouchEnd);
+  handleTouchEndRef.current = handleTouchEnd;
+
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => handleWheel(e);
+    const onTouchStart = (e: TouchEvent) => handleTouchStartRef.current(e);
+    const onTouchMove = (e: TouchEvent) => handleTouchMoveRef.current(e);
+    const onTouchEnd = (e: TouchEvent) => handleTouchEndRef.current(e);
     el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
+    el.addEventListener('touchstart', onTouchStart, { passive: false });
+    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    el.addEventListener('touchend', onTouchEnd, { passive: false });
+    el.addEventListener('touchcancel', onTouchEnd, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchEnd);
+    };
   }, []);
 
   // Keyboard shortcuts (Physical keycode layout-independent)
@@ -3364,7 +3439,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
           fileName,
           extractedText: resolvedExtractedText,
           fileDataUrl,
-          imageUrl: fileDataUrl || `/api/attachments/${data.hash}`,
+          imageUrl: data.hash ? `/api/attachments/${data.hash}` : fileDataUrl,
           uploaderOrigin: window.location.origin,
           showPreview: hasTextPreview || isPdf || isPlainTextDoc,
           author: effectiveScope === 'team' ? (agentStatus.value?.memberName || '') : '',
@@ -4779,9 +4854,6 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
       onMouseLeave={() => { setCursorScreenPos(null); awareness.setLocalStateField('cursor', null); }}
       onMouseDown={handleBackgroundPointerDown}
       onContextMenu={isBoardLockedReadOnly ? (e) => e.preventDefault() : handleContextMenu}
-      onTouchStart={handleTouchStart}
-      onTouchMove={handleTouchMove}
-      onTouchEnd={handleTouchEnd}
       onDragOver={(e) => {
         handleDragOver(e);
       }}
@@ -4966,12 +5038,12 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
             background: 'rgba(17, 19, 28, 0.95)',
             border: '1px solid rgba(245, 158, 11, 0.45)',
             borderRadius: '16px',
-            boxShadow: '0 12px 32px rgba(0, 0, 0, 0.6)',
+            boxShadow: isMobileMemoryConstrained ? 'none' : '0 12px 32px rgba(0, 0, 0, 0.6)',
             display: 'flex',
             alignItems: 'center',
             gap: '16px',
             fontSize: '12px',
-            backdropFilter: 'blur(12px)'
+            ...(isMobileMemoryConstrained ? {} : { backdropFilter: 'blur(12px)' })
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#fcd34d', fontWeight: 600 }}>
@@ -6112,6 +6184,33 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         const grid = computeContinuousGrid(viewport.zoom, viewport.x, viewport.y);
         const baseStroke = '255, 255, 255';
 
+        // On iOS / constrained mobile WebKit, use zero-SVG CSS gradients for the infinite grid
+        // so GPUProcess never re-rasterizes 3 full-viewport 3x Retina SVG <pattern> layers per frame.
+        if (isMobileMemoryConstrained) {
+          const step = Math.max(12, Math.round(grid.coarseStep));
+          const offX = Math.round(grid.coarseOffsetX);
+          const offY = Math.round(grid.coarseOffsetY);
+          const bgImage =
+            gridType === 'dots'
+              ? `radial-gradient(circle, rgba(${baseStroke}, 0.22) 1.2px, transparent 1.2px)`
+              : `linear-gradient(to right, rgba(${baseStroke}, 0.08) 1px, transparent 1px), linear-gradient(to bottom, rgba(${baseStroke}, 0.08) 1px, transparent 1px)`;
+          return (
+            <div
+              class="canvas-grid-css-layer"
+              aria-hidden="true"
+              style={{
+                position: 'fixed',
+                inset: 0,
+                pointerEvents: 'none',
+                zIndex: 0,
+                backgroundImage: bgImage,
+                backgroundSize: `${step}px ${step}px`,
+                backgroundPosition: `${offX}px ${offY}px`
+              }}
+            />
+          );
+        }
+
         return (
           <svg
             class="canvas-grid-svg-layer"
@@ -6284,6 +6383,8 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
           edges={canvasEdges}
           selectedEdgeId={isBoardLockedReadOnly ? null : selectedEdgeId}
           viewportZoom={viewport.zoom}
+          viewportBounds={viewportWorldBounds}
+          isMobile={isMobileMemoryConstrained}
           readOnly={isBoardLockedReadOnly}
           onSelectEdge={(id) => {
             if (isViewerMode.value) return;
@@ -6308,7 +6409,8 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
           }}
         />
 
-        {/* SVG Snap Lines & Interactive Drag Lines */}
+        {/* SVG Snap Lines & Interactive Drag Lines (mounted only while actively dragging/connecting) */}
+        {(alignmentGuides.length > 0 || Boolean(reconnectEdgeState) || Boolean(connectingState)) && (
         <svg
           class="canvas-svg-layer"
           style={{
@@ -6505,6 +6607,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
             );
           })()}
         </svg>
+        )}
 
         {/* Real-time Ghost Drop Preview Card */}
         {ghostDropPreview && (
@@ -6553,7 +6656,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
             ? `${nodeColorHex}80`
             : nodeColorHex;
 
-          const widgetGlow = isWidget && nodeColorHex !== CANVAS_COLORS.default
+          const widgetGlow = !isMobileMemoryConstrained && isWidget && nodeColorHex !== CANVAS_COLORS.default
             ? `0 8px 24px rgba(0, 0, 0, 0.4), 0 0 16px ${nodeColorHex}18`
             : undefined;
 
@@ -6740,7 +6843,8 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                       node.h,
                       viewport.zoom,
                       isSelected
-                    )
+                    ) ||
+                    shouldUseMobileWidgetLod(isMobileMemoryConstrained, viewport.zoom, isSelected)
                   ) {
                     return (
                       <div class="mobile-lod-card-shell" data-testid="mobile-lod-note">
@@ -6765,9 +6869,12 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                 })()
               ) : isImage ? (
                 <div class="node-image-container" onMouseDown={(e) => handleNodePointerDown(node, e as any)}>
-                  {shouldMountImageOnMobile(isMobileMemoryConstrained, node.w, node.h, viewport.zoom) ? (
+                  {(mobileAllowedImageIds === null
+                    ? shouldMountImageOnMobile(isMobileMemoryConstrained, node.w, node.h, viewport.zoom)
+                    : mobileAllowedImageIds.has(node.id)) ? (
                     <img
                       src={
+                        (node.fileHash ? `/api/attachments/${node.fileHash}` : undefined) ||
                         getSafeAttachmentUrl(node.imageUrl, node.fileHash) ||
                         getSafeAttachmentUrl(node.fileDataUrl, undefined) ||
                         ''
@@ -7084,7 +7191,9 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                                     class="mobile-pdf-load-btn"
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                      setMobileLoadedPdfs((prev) => ({ ...prev, [node.id]: true }));
+                                      setMobileLoadedPdfs((prev) =>
+                                        isMobileMemoryConstrained ? { [node.id]: true } : { ...prev, [node.id]: true }
+                                      );
                                     }}
                                   >
                                     Tap to load PDF
@@ -7124,7 +7233,8 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                               node.h,
                               viewport.zoom,
                               isSelected
-                            )
+                            ) ||
+                            shouldUseMobileWidgetLod(isMobileMemoryConstrained, viewport.zoom, isSelected)
                           ) {
                             return (
                               <div class="mobile-lod-card-shell" data-testid="mobile-lod-doc">
@@ -7517,6 +7627,23 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                       overflow: 'hidden'
                     }}
                   >
+                    {shouldRenderStaticTextNode(
+                      isMobileMemoryConstrained,
+                      Boolean(isViewerMode.value),
+                      editingNodeId === node.id,
+                      Boolean(node.locked)
+                    ) ? (
+                      <div
+                        class={`node-static-text shape-static-text ${!node.text ? 'is-placeholder' : ''}`}
+                        style={{
+                          fontSize: `${node.fontSize || calculateAutoFontSize(node.text, node.w, node.h, 'shape')}px`,
+                          textAlign: (node.text && (node.text.includes('\n') || node.text.length > 36)) ? 'left' : 'center',
+                          lineHeight: 1.4
+                        }}
+                      >
+                        {node.text || (isViewerMode.value ? '' : t('canvas.enter_text'))}
+                      </div>
+                    ) : (
                     <textarea
                       id={`node-textarea-${node.id}`}
                       class="node-inline-textarea shape-inline-textarea"
@@ -7626,10 +7753,23 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                         }
                       }}
                     />
+                    )}
                   </div>
                 </div>
               ) : node.type === 'checklist' ? (
                 (() => {
+                  if (shouldUseMobileWidgetLod(isMobileMemoryConstrained, viewport.zoom, isSelected)) {
+                    return (
+                      <div class="mobile-lod-card-shell" data-testid="mobile-lod-checklist">
+                        <div class="mobile-lod-card-title">{node.fileName || t('widget.checklist')}</div>
+                        <div class="mobile-lod-card-lines" aria-hidden="true">
+                          <span />
+                          <span />
+                          <span />
+                        </div>
+                      </div>
+                    );
+                  }
                   const items = parseChecklistItems(node.text);
                   const doneCount = items.filter((it) => it.done).length;
                   const progressPct = items.length > 0 ? Math.round((doneCount / items.length) * 100) : 0;
@@ -7738,6 +7878,18 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                 })()
               ) : node.type === 'table' ? (
                 (() => {
+                  if (shouldUseMobileWidgetLod(isMobileMemoryConstrained, viewport.zoom, isSelected)) {
+                    return (
+                      <div class="mobile-lod-card-shell" data-testid="mobile-lod-table">
+                        <div class="mobile-lod-card-title">{node.fileName || t('widget.table')}</div>
+                        <div class="mobile-lod-card-lines" aria-hidden="true">
+                          <span />
+                          <span />
+                          <span />
+                        </div>
+                      </div>
+                    );
+                  }
                   const table = parseTableData(node.text);
                   return (
                     <div
@@ -7815,6 +7967,18 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                 })()
               ) : node.type === 'kanban' ? (
                 (() => {
+                  if (shouldUseMobileWidgetLod(isMobileMemoryConstrained, viewport.zoom, isSelected)) {
+                    return (
+                      <div class="mobile-lod-card-shell" data-testid="mobile-lod-kanban">
+                        <div class="mobile-lod-card-title">{node.text || t('widget.kanban')}</div>
+                        <div class="mobile-lod-card-lines" aria-hidden="true">
+                          <span />
+                          <span />
+                          <span />
+                        </div>
+                      </div>
+                    );
+                  }
                   const cards = parseKanbanCards(node.description);
                   return (
                     <div
@@ -7909,6 +8073,18 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                 })()
               ) : node.type === 'code' ? (
                 (() => {
+                  if (shouldUseMobileWidgetLod(isMobileMemoryConstrained, viewport.zoom, isSelected)) {
+                    return (
+                      <div class="mobile-lod-card-shell" data-testid="mobile-lod-code">
+                        <div class="mobile-lod-card-title">{node.codeLanguage || t('widget.code')}</div>
+                        <div class="mobile-lod-card-lines" aria-hidden="true">
+                          <span />
+                          <span />
+                          <span />
+                        </div>
+                      </div>
+                    );
+                  }
                   const lang = node.codeLanguage || 'typescript';
                   return (
                     <div
@@ -8045,6 +8221,15 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                   };
 
                   return (
+                    shouldUseMobileWidgetLod(isMobileMemoryConstrained, viewport.zoom, isSelected) ? (
+                      <div class="mobile-lod-card-shell" data-testid="mobile-lod-chart">
+                        <div class="mobile-lod-card-title">{node.text || t('widget.chart')}</div>
+                        <div class="mobile-lod-card-lines" aria-hidden="true">
+                          <span />
+                          <span />
+                        </div>
+                      </div>
+                    ) : (
                     <div
                       class="node-chart-card"
                       style={{
@@ -8177,7 +8362,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                                       fontWeight="700"
                                       textAnchor="middle"
                                       dominantBaseline="central"
-                                      style={{ filter: 'drop-shadow(0 1px 2px rgba(0,0,0,0.85))', pointerEvents: 'none' }}
+                                      style={isMobileMemoryConstrained ? { pointerEvents: 'none' } : { filter: 'drop-shadow(0 1px 2px rgba(0,0,0,0.85))', pointerEvents: 'none' }}
                                     >
                                       100%
                                     </text>
@@ -8232,7 +8417,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                                       fontWeight="700"
                                       textAnchor="middle"
                                       dominantBaseline="central"
-                                      style={{ filter: 'drop-shadow(0 1px 2px rgba(0,0,0,0.85))', pointerEvents: 'none' }}
+                                      style={isMobileMemoryConstrained ? { pointerEvents: 'none' } : { filter: 'drop-shadow(0 1px 2px rgba(0,0,0,0.85))', pointerEvents: 'none' }}
                                     >
                                       {pct}%
                                     </text>
@@ -8265,7 +8450,7 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                                         fontWeight="700"
                                         textAnchor="middle"
                                         dominantBaseline="central"
-                                        style={{ filter: 'drop-shadow(0 1px 2px rgba(0,0,0,0.9))' }}
+                                        style={isMobileMemoryConstrained ? undefined : { filter: 'drop-shadow(0 1px 2px rgba(0,0,0,0.9))' }}
                                       >
                                         {pct}%
                                       </text>
@@ -8488,8 +8673,24 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
                         )}
                       </div>
                     </div>
+                    )
                   );
                 })()
+              ) : shouldRenderStaticTextNode(
+                isMobileMemoryConstrained,
+                Boolean(isViewerMode.value),
+                editingNodeId === node.id,
+                Boolean(node.locked)
+              ) ? (
+                <div
+                  class={`node-static-text ${!node.text ? 'is-placeholder' : ''}`}
+                  style={{
+                    fontSize: `${node.fontSize || calculateAutoFontSize(node.text, node.w, node.h, node.type)}px`,
+                    color: isTextNode ? textNodeColorHex : undefined
+                  }}
+                >
+                  {node.text || (isViewerMode.value ? '' : t('canvas.enter_text'))}
+                </div>
               ) : (
                 <textarea
                   id={`node-textarea-${node.id}`}
@@ -8687,61 +8888,68 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
           );
         })}
 
-        {/* Dedicated Pure Vector Ink Layer (Drawings never have selection boxes or resize handles) */}
-        <svg
-          class="miro-ink-layer"
-          style={{
-            position: 'absolute',
-            left: 0,
-            top: 0,
-            width: '100%',
-            height: '100%',
-            overflow: 'visible',
-            pointerEvents: 'none',
-            zIndex: 25
-          }}
-        >
-          {visibleNodes
-            .filter((n) => !n.deleted && n.type === 'drawing')
-            .map((drawNode) => {
-              const mode =
-                (drawNode as any).drawMode ||
-                (drawNode.opacity && drawNode.opacity < 0.5 ? 'highlighter' : 'pen');
-              const baseWidth = drawNode.strokeWidth || 4;
-              const color = drawNode.color || '#818cf8';
+        {/* Dedicated Pure Vector Ink Layer (mounted only when drawings exist or drawing is active) */}
+        {(() => {
+          const visibleDrawings = visibleNodes.filter((n) => !n.deleted && n.type === 'drawing');
+          const hasLiveStroke = Boolean(currentStroke && currentStroke.length > 1);
+          if (visibleDrawings.length === 0 && !hasLiveStroke) return null;
+          return (
+            <svg
+              class="miro-ink-layer"
+              style={{
+                position: 'absolute',
+                left: 0,
+                top: 0,
+                width: '100%',
+                height: '100%',
+                overflow: 'visible',
+                pointerEvents: 'none',
+                zIndex: 25
+              }}
+            >
+              {visibleDrawings.map((drawNode) => {
+                const mode =
+                  (drawNode as any).drawMode ||
+                  (drawNode.opacity && drawNode.opacity < 0.5 ? 'highlighter' : 'pen');
+                const baseWidth = drawNode.strokeWidth || 4;
+                const color = drawNode.color || '#818cf8';
 
-              return (
-                <g
-                  key={drawNode.id}
-                  transform={`translate(${drawNode.x}, ${drawNode.y})`}
-                  style={{ pointerEvents: 'none' }}
-                >
+                return (
+                  <g
+                    key={drawNode.id}
+                    transform={`translate(${drawNode.x}, ${drawNode.y})`}
+                    style={{ pointerEvents: 'none' }}
+                  >
+                    {renderInkStroke(
+                      drawNode.id,
+                      drawNode.svgPath || '',
+                      color,
+                      baseWidth,
+                      mode,
+                      (drawNode as any).points,
+                      isMobileMemoryConstrained
+                    )}
+                  </g>
+                );
+              })}
+
+              {/* Live freehand drawing stroke preview */}
+              {hasLiveStroke && currentStroke && (
+                <g style={{ pointerEvents: 'none' }}>
                   {renderInkStroke(
-                    drawNode.id,
-                    drawNode.svgPath || '',
-                    color,
-                    baseWidth,
-                    mode,
-                    (drawNode as any).points
+                    'live-preview-stroke',
+                    pointsToSmoothSvgPath(currentStroke),
+                    drawColor,
+                    drawWidth,
+                    drawMode,
+                    currentStroke,
+                    isMobileMemoryConstrained
                   )}
                 </g>
-              );
-            })}
-
-          {/* Live freehand drawing stroke preview */}
-          {currentStroke && currentStroke.length > 1 && (
-            <g style={{ pointerEvents: 'none' }}>
-              {renderInkStroke(
-                'live-preview-stroke',
-                pointsToSmoothSvgPath(currentStroke),
-                drawColor,
-                drawWidth,
-                drawMode,
-                currentStroke
               )}
-            </g>
-          )}
-        </svg>
+            </svg>
+          );
+        })()}
 
         {/* Marquee Selection Box */}
         {marqueeBox && (

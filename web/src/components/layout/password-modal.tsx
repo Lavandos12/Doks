@@ -57,8 +57,8 @@ export function PasswordModal({ isOpen, onSuccess }: PasswordModalProps): VNode 
               placeholder="Team password..."
               value={password}
               onInput={(e: any) => setPassword(e.target.value)}
-              style={{ width: '100%', padding: '10px 14px', borderRadius: '8px', border: error ? '1px solid #ef4444' : '1px solid rgba(255, 255, 255, 0.15)', background: 'rgba(0, 0, 0, 0.4)', color: '#fff', fontSize: '14px', outline: 'none' }}
-              autoFocus
+              style={{ width: '100%', padding: '10px 14px', borderRadius: '8px', border: error ? '1px solid #ef4444' : '1px solid rgba(255, 255, 255, 0.15)', background: 'rgba(0, 0, 0, 0.4)', color: '#fff', fontSize: '16px', outline: 'none' }}
+              autoComplete="current-password"
             />
             {error && <span style={{ color: '#f87171', fontSize: '12px', textAlign: 'left' }}>{error}</span>}
             <button type="submit" class="btn-primary" disabled={loading} style={{ width: '100%', padding: '10px', fontSize: '14px', fontWeight: 600, borderRadius: '8px', cursor: 'pointer' }}>

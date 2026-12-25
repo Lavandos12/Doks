@@ -55,6 +55,26 @@ export class S3Storage {
     return this.hmac(kService, 'aws4_request');
   }
 
+  private async fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 20000): Promise<Response> {
+    if (typeof AbortController === 'undefined' || timeoutMs <= 0) {
+      return fetch(url, init);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      try {
+        controller.abort();
+      } catch {}
+    }, timeoutMs);
+    if (typeof (timer as any).unref === 'function') {
+      (timer as any).unref();
+    }
+    try {
+      return await fetch(url, { ...init, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   public async uploadFile(remoteKey: string, localFilePath: string): Promise<boolean> {
     if (!this.config || !fs.existsSync(localFilePath)) return false;
 
@@ -82,7 +102,7 @@ export class S3Storage {
 
       const authHeader = `AWS4-HMAC-SHA256 Credential=${this.config.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
 
-      const res = await fetch(targetUrl, {
+      const res = await this.fetchWithTimeout(targetUrl, {
         method: 'PUT',
         headers: {
           'Host': endpointUrl.host,
@@ -92,7 +112,7 @@ export class S3Storage {
           'Content-Type': 'application/octet-stream'
         },
         body: fileData
-      });
+      }, 25000);
 
       if (!res.ok) {
         console.error(`[S3Storage] Upload failed (${res.status}): ${await res.text()}`);
@@ -131,7 +151,7 @@ export class S3Storage {
 
       const authHeader = `AWS4-HMAC-SHA256 Credential=${this.config.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
 
-      const res = await fetch(targetUrl, {
+      const res = await this.fetchWithTimeout(targetUrl, {
         method: 'GET',
         headers: {
           'Host': endpointUrl.host,
@@ -139,7 +159,7 @@ export class S3Storage {
           'x-amz-content-sha256': payloadHash,
           'Authorization': authHeader
         }
-      });
+      }, 20000);
 
       if (res.status === 404) return false;
       if (!res.ok) {

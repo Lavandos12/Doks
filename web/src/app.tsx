@@ -257,9 +257,7 @@ export function App() {
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            gap: '12px',
-            backdropFilter: 'blur(8px)',
-            boxShadow: '0 2px 8px rgba(0, 0, 0, 0.3)'
+            gap: '12px'
           }}
         >
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
@@ -327,6 +325,9 @@ export function App() {
                   <>
                     <div class="doks-auth-spinner" />
                     <span>Connecting to workspace...</span>
+                    <span style={{ fontSize: '11.5px', color: '#64748b' }}>
+                      Cloud server may take a few seconds to wake up
+                    </span>
                   </>
                 )}
               </div>

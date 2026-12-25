@@ -30,7 +30,28 @@ function loadPdfJs(): Promise<PdfJsModule> {
         import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url')
       ]);
       if (workerMod && typeof workerMod.default === 'string' && workerMod.default) {
-        mod.GlobalWorkerOptions.workerSrc = workerMod.default;
+        const rawWorkerUrl = workerMod.default;
+        let finalWorkerSrc = rawWorkerUrl;
+        // Inject Promise.withResolvers polyfill inside the PDF.js module worker scope so
+        // pdfjs-dist@4.10.38 never crashes on iOS Safari < 17.4 where main-thread polyfills do not reach Workers.
+        if (
+          typeof window !== 'undefined' &&
+          typeof Blob !== 'undefined' &&
+          typeof URL !== 'undefined' &&
+          typeof URL.createObjectURL === 'function'
+        ) {
+          try {
+            const absWorkerUrl = new URL(rawWorkerUrl, window.location.href).href;
+            const bootstrap =
+              'if(typeof Promise!=="undefined"&&typeof Promise.withResolvers!=="function"){' +
+              'Promise.withResolvers=function(){var r,j;var p=new this(function(a,b){r=a;j=b;});return{promise:p,resolve:r,reject:j};};' +
+              '}\nimport ' + JSON.stringify(absWorkerUrl) + ';\n';
+            finalWorkerSrc = URL.createObjectURL(new Blob([bootstrap], { type: 'text/javascript' }));
+          } catch {
+            finalWorkerSrc = rawWorkerUrl;
+          }
+        }
+        mod.GlobalWorkerOptions.workerSrc = finalWorkerSrc;
       }
       return mod;
     })().catch((err) => {
@@ -464,24 +485,68 @@ export function PdfDocumentViewer({
         )}
         {!loading && pdfDoc && totalPages > 0 && (
           <div class="pdf-pages-stack">
-            {pageRatios.map((ratio, idx) => (
+            {isMobile ? (
               <PdfPageSlot
-                key={`${idx + 1}`}
+                key={`mobile-page-${currentPage}`}
                 pdfDoc={pdfDoc}
-                pageNumber={idx + 1}
+                pageNumber={currentPage}
                 targetWidth={renderWidth}
-                aspectRatio={ratio}
-                scrollRoot={scrollRef.current}
+                aspectRatio={pageRatios[currentPage - 1] || 1.414}
+                scrollRoot={null}
                 budget={budget}
               />
-            ))}
+            ) : (
+              pageRatios.map((ratio, idx) => (
+                <PdfPageSlot
+                  key={`${idx + 1}`}
+                  pdfDoc={pdfDoc}
+                  pageNumber={idx + 1}
+                  targetWidth={renderWidth}
+                  aspectRatio={ratio}
+                  scrollRoot={scrollRef.current}
+                  budget={budget}
+                />
+              ))
+            )}
           </div>
         )}
       </div>
 
       {!loading && totalPages > 0 && (
-        <div class="pdf-page-indicator" aria-live="polite">
-          {currentPage} / {totalPages}
+        <div class="pdf-page-indicator" aria-live="polite" style={isMobile && totalPages > 1 ? { pointerEvents: 'auto', display: 'inline-flex', alignItems: 'center', gap: '8px' } : undefined}>
+          {isMobile && totalPages > 1 && (
+            <button
+              type="button"
+              disabled={currentPage <= 1}
+              onClick={(e) => {
+                e.stopPropagation();
+                const next = Math.max(1, currentPage - 1);
+                setCurrentPage(next);
+                onPageInfo?.({ currentPage: next, totalPages });
+              }}
+              style={{ background: 'transparent', border: 'none', color: '#e2e8f0', cursor: 'pointer', padding: '0 4px', fontSize: '12px' }}
+              aria-label="Previous page"
+            >
+              ‹
+            </button>
+          )}
+          <span>{currentPage} / {totalPages}</span>
+          {isMobile && totalPages > 1 && (
+            <button
+              type="button"
+              disabled={currentPage >= totalPages}
+              onClick={(e) => {
+                e.stopPropagation();
+                const next = Math.min(totalPages, currentPage + 1);
+                setCurrentPage(next);
+                onPageInfo?.({ currentPage: next, totalPages });
+              }}
+              style={{ background: 'transparent', border: 'none', color: '#e2e8f0', cursor: 'pointer', padding: '0 4px', fontSize: '12px' }}
+              aria-label="Next page"
+            >
+              ›
+            </button>
+          )}
         </div>
       )}
     </div>

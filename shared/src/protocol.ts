@@ -122,12 +122,17 @@ export function uint8ArrayToBase64(bytes: Uint8Array): string {
   if (typeof NodeBuffer !== 'undefined') {
     return NodeBuffer.from(bytes).toString('base64');
   }
-  let binary = '';
-  const len = bytes.byteLength;
-  for (let i = 0; i < len; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  const CHUNK_SIZE = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.byteLength; i += CHUNK_SIZE) {
+    const slice = bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.byteLength));
+    let chunk = '';
+    for (let j = 0; j < slice.length; j++) {
+      chunk += String.fromCharCode(slice[j]);
+    }
+    parts.push(chunk);
   }
-  return btoa(binary);
+  return btoa(parts.join(''));
 }
 
 export function base64ToUint8Array(base64: string): Uint8Array {
