@@ -175,6 +175,43 @@ describe('v102 iOS Deep Audit & Render Cloud Fixes', () => {
           payload: JSON.stringify({ s: '12_board_nodes', t: 420, e: 'n=45,z=0.10' })
         });
         expect(diagRes.statusCode).toBe(204);
+
+        // 4. GET /api/docs/:docName/snapshot requires auth, serves gzipped binary Yjs state & blocks solo docs for non-host
+        const teamDoc = dm.getOrCreateDoc('team:doks-board-snaptest');
+        const nodesMap = teamDoc.getMap('nodes');
+        nodesMap.set('n1', { id: 'n1', text: 'hello '.repeat(200) });
+
+        const unauthSnapRes = await fastify.inject({
+          method: 'GET',
+          url: `/api/docs/${encodeURIComponent('team:doks-board-snaptest')}/snapshot`,
+          headers: { host: 'doks.onrender.com' }
+        });
+        expect(unauthSnapRes.statusCode).toBe(401);
+
+        const peerCookie = `doks_peer=${(srv as any).peerSessionToken}`;
+        const snapRes = await fastify.inject({
+          method: 'GET',
+          url: `/api/docs/${encodeURIComponent('team:doks-board-snaptest')}/snapshot`,
+          headers: {
+            host: 'doks.onrender.com',
+            'accept-encoding': 'gzip',
+            cookie: peerCookie
+          }
+        });
+        expect(snapRes.statusCode).toBe(200);
+        expect(snapRes.headers['content-encoding']).toBe('gzip');
+        expect(Number(snapRes.headers['x-doks-raw-bytes'])).toBeGreaterThan(256);
+
+        const soloSnapRes = await fastify.inject({
+          method: 'GET',
+          url: `/api/docs/${encodeURIComponent('solo:doks-board-secret')}/snapshot`,
+          headers: {
+            host: 'doks.onrender.com',
+            'x-forwarded-for': '203.0.113.5',
+            cookie: peerCookie
+          }
+        });
+        expect(soloSnapRes.statusCode).toBe(403);
       } finally {
         await fastify.close();
         await ps.stop();

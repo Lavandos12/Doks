@@ -19,7 +19,7 @@ import {
   decodeTextFromDataUrl,
   isPlainTextFileName
 } from '@doks/shared';
-import { yjsClient, agentStatus, connectionState } from '../../state/yjs-client.js';
+import { yjsClient, agentStatus, connectionState, docSyncStatus } from '../../state/yjs-client.js';
 import {
   openTab,
   notes,
@@ -9089,6 +9089,14 @@ export function BoardCanvas({ boardId, gridType = 'lines', snapToGrid = false, s
         ))}
       </div>
       </>
+      )}
+
+      {/* Visible loading indicator while a board's Yjs state is syncing over mobile/VPN */}
+      {nodesList.length === 0 && docSyncStatus.value[docName] === 'loading' && (
+        <div class="board-syncing-overlay" data-testid="board-syncing-indicator" role="status">
+          <div class="doks-auth-spinner" />
+          <span>Syncing board...</span>
+        </div>
       )}
 
       {/* Quick Connect Drop Mini-Menu on Empty Space (clamped to viewport) */}

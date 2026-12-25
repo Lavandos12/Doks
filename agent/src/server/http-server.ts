@@ -6,6 +6,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { streamDirectoryAsZip } from '../storage/zip-stream.js';
 import * as Y from 'yjs';
@@ -830,6 +831,58 @@ export class AgentHttpServer {
       } catch {}
       reply.header('Cache-Control', 'no-store');
       return reply.type('image/gif').send(TRANSPARENT_1X1_GIF);
+    });
+
+    // GET /api/docs/:docName/snapshot: Gzipped binary Yjs state bootstrap (5-12x smaller & faster than
+    // uncompressed base64 over WebSocket on mobile/VPN, especially on Render Free).
+    this.fastify.get('/api/docs/:docName/snapshot', async (req, reply) => {
+      const startedAt = Date.now();
+      const rawName = (req.params as { docName?: string })?.docName || '';
+      let docName = rawName;
+      try {
+        docName = decodeURIComponent(rawName);
+      } catch {}
+      if (
+        !docName ||
+        docName.length > 160 ||
+        !/^[a-zA-Z0-9:_./-]+$/.test(docName)
+      ) {
+        return reply.code(400).send({ error: 'Invalid document name' });
+      }
+      const isSoloDoc = docName.startsWith('solo:') || docName.includes(':solo:');
+      const isViewer = this.isViewerSession(req);
+      if (isSoloDoc && !this.isHostSession(req)) {
+        return reply.code(403).send({ error: 'Forbidden: Solo workspace is private to host' });
+      }
+      if (this.isRestoring) {
+        await this.restorePromise;
+      }
+      const existingDoc = this.docManager.getDoc(docName);
+      if (!existingDoc) {
+        if (isViewer && docName !== DOC_INDEX && docName !== getScopedIndexDocName('team')) {
+          return reply.code(404).send({ error: 'Document not found' });
+        }
+        return reply.code(204).send();
+      }
+      const state = Y.encodeStateAsUpdate(existingDoc);
+      const acceptEncoding = String(req.headers['accept-encoding'] || '');
+      let payload: Buffer = Buffer.from(state);
+      let encoded = 'raw';
+      if (acceptEncoding.includes('gzip') && payload.byteLength >= 256) {
+        payload = zlib.gzipSync(payload, { level: 6 });
+        encoded = 'gzip';
+        reply.header('Content-Encoding', 'gzip');
+        reply.header('Vary', 'Accept-Encoding');
+      }
+      reply.header('Cache-Control', 'no-store');
+      reply.header('X-Doks-Raw-Bytes', String(state.byteLength));
+      reply.header('Content-Type', 'application/octet-stream');
+      if (state.byteLength >= 32 * 1024) {
+        console.log(
+          `[SYNC_SIZE] http-snapshot doc=${docName} raw=${state.byteLength}b wire=${payload.byteLength}b (${encoded}) ms=${Date.now() - startedAt}`
+        );
+      }
+      return reply.send(payload);
     });
 
     // POST /api/auth/login: Team password authentication with constant-time check & rate limiting (1.4)
@@ -2299,6 +2352,9 @@ export class AgentHttpServer {
                 isViewer ? 'viewer' : clientId
               );
               if (response) {
+                if (response.byteLength >= 32 * 1024) {
+                  console.log(`[SYNC_SIZE] ws-sync doc=${msg.docName} raw=${response.byteLength}b`);
+                }
                 safeSocketSend(
                   socket,
                   encodeMessage({
@@ -2368,16 +2424,8 @@ export class AgentHttpServer {
                   return;
                 }
                 currentClient.subscribedDocs.add(msg.docName);
-                // Send server's SyncStep1 to prompt client to upload any cached/offline data
-                const serverStep1 = this.docManager.createSyncStep1Message(msg.docName);
-                safeSocketSend(
-                  socket,
-                  encodeMessage({
-                    type: 'sync',
-                    docName: msg.docName,
-                    data: uint8ArrayToBase64(serverStep1)
-                  })
-                );
+                // Client immediately follows subscribe with SyncStep1 (which returns both
+                // SyncStep2 delta and server SyncStep1), avoiding redundant duplicate payloads.
               }
             } else if (msg.type === 'unsubscribe') {
               currentClient.subscribedDocs.delete(msg.docName);

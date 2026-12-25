@@ -9367,6 +9367,25 @@ html, body, #app, .app-layout {
   width: 48%;
 }
 
+.board-syncing-overlay {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 45;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-radius: 12px;
+  background: rgba(15, 18, 28, 0.9);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  color: #e2e8f0;
+  font-size: 13px;
+  font-weight: 500;
+  pointer-events: none;
+}
+
 .mobile-overview-hint-pill {
   position: fixed;
   left: 12px;

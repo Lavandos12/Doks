@@ -20,6 +20,7 @@ export interface OverviewNodeItem {
   h: number;
   z?: number;
   text?: string;
+  description?: string;
   color?: string;
   fileName?: string;
   fontSize?: number;
@@ -525,24 +526,87 @@ export const MobileCanvasOverview: FunctionComponent<MobileCanvasOverviewProps> 
             ctx.fillText(badge, sx + 5, sy + headerOffset * 0.5 + 1);
           }
 
-          const title = n.fileName || n.text || '';
-          if (title) {
+          const rawTitle = n.fileName || (n.type === 'checklist' ? '' : n.text) || '';
+          const headerText =
+            n.type === 'checklist'
+              ? n.fileName || 'Checklist'
+              : rawTitle;
+          let contentTop = sy + headerOffset;
+          if (headerText) {
+            const firstLine = headerText.split('\n')[0] || '';
+            const usedTitleH =
+              n.type === 'checklist' || n.type === 'kanban' || n.type === 'note'
+                ? Math.min(20, Math.max(12, sh - headerOffset))
+                : Math.max(12, sh - headerOffset);
             drawOverviewCardLabel(
               ctx,
-              title,
+              n.type === 'checklist' || n.type === 'kanban' || n.type === 'note' ? firstLine : headerText,
               sx,
-              sy + headerOffset,
+              contentTop,
               sw,
-              Math.max(12, sh - headerOffset),
+              usedTitleH,
               zoom,
               true,
               '#e2e8f0'
             );
-          } else if (sh >= 36) {
-            ctx.fillStyle = 'rgba(148, 163, 184, 0.2)';
-            const lineW = Math.max(8, sw - 16);
-            ctx.fillRect(sx + 8, sy + headerOffset + 12, lineW * 0.85, 3);
-            ctx.fillRect(sx + 8, sy + headerOffset + 20, lineW * 0.6, 3);
+            contentTop += usedTitleH;
+          }
+
+          // Render compact content preview lines for checklists, kanban, notes, and tables
+          const bodyAvailH = sy + sh - contentTop - 3;
+          if (bodyAvailH >= 12 && sw >= 34) {
+            let previewLines: string[] = [];
+            if (n.type === 'checklist' && n.text) {
+              previewLines = n.text
+                .split('\n')
+                .map((l) => l.trim())
+                .filter(Boolean)
+                .slice(0, 6)
+                .map((l) => {
+                  const done = /^-\s*\[[xX]\]/.test(l);
+                  const clean = l.replace(/^-\s*\[[ xX]\]\s*/, '').trim();
+                  return `${done ? '✓' : '○'} ${clean}`;
+                });
+            } else if (n.type === 'kanban' && n.description) {
+              previewLines = n.description
+                .split('\n')
+                .map((l) => l.trim())
+                .filter(Boolean)
+                .slice(0, 6)
+                .map((l) => `• ${l}`);
+            } else if (n.type === 'note' && n.text) {
+              previewLines = n.text
+                .split('\n')
+                .slice(1)
+                .map((l) => l.trim())
+                .filter(Boolean)
+                .slice(0, 5);
+            }
+
+            if (previewLines.length > 0) {
+              drawOverviewCardLabel(
+                ctx,
+                previewLines.join('\n'),
+                sx,
+                contentTop,
+                sw,
+                bodyAvailH,
+                zoom,
+                false,
+                'rgba(203, 213, 225, 0.82)'
+              );
+            } else if (!headerText && sh >= 36) {
+              ctx.fillStyle = 'rgba(148, 163, 184, 0.2)';
+              const lineW = Math.max(8, sw - 16);
+              ctx.fillRect(sx + 8, sy + headerOffset + 12, lineW * 0.85, 3);
+              ctx.fillRect(sx + 8, sy + headerOffset + 20, lineW * 0.6, 3);
+            } else if (n.type === 'table' && bodyAvailH >= 20) {
+              ctx.fillStyle = 'rgba(148, 163, 184, 0.16)';
+              const rows = Math.min(4, Math.floor(bodyAvailH / 10));
+              for (let r = 0; r < rows; r++) {
+                ctx.fillRect(sx + 6, contentTop + 4 + r * 9, Math.max(8, sw - 12), 2);
+              }
+            }
           }
         }
         ctx.restore();

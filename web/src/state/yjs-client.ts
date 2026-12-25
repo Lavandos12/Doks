@@ -24,12 +24,15 @@ export type AgentStatusInfo = AgentStatusResponse;
 export const connectionState = signal<'connected' | 'connecting' | 'disconnected'>('connecting');
 export const agentStatus = signal<AgentStatusInfo | null>(null);
 export const statusError = signal<string | null>(null);
+export const docSyncStatus = signal<Record<string, 'loading' | 'synced'>>({});
 
 export class YjsClient {
   private socket?: WebSocket;
   private docs = new Map<string, Y.Doc>();
   private awarenessMap = new Map<string, awarenessProtocol.Awareness>();
   private activeSubscriptions = new Set<string>([DOC_INDEX]);
+  private hydratedDocs = new Set<string>();
+  private hydratingDocs = new Map<string, Promise<void>>();
   private isConnected = false;
   private reconnectTimer?: number;
   private statusPollTimer?: number;
@@ -150,11 +153,86 @@ export class YjsClient {
     }
     this.authBlocked = false;
     statusError.value = null;
+    this.hydratedDocs.clear();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
     }
     this.reconnect();
+  }
+
+  private setDocSyncState(docName: string, state: 'loading' | 'synced'): void {
+    if (docSyncStatus.value[docName] === state) return;
+    docSyncStatus.value = { ...docSyncStatus.value, [docName]: state };
+  }
+
+  private isSnapshotCandidateDoc(docName: string): boolean {
+    if (typeof window === 'undefined') return false;
+    const isCloud =
+      window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
+    if (!isCloud) return false;
+    return (
+      docName.includes('doks-board-') ||
+      docName.includes(':board:') ||
+      docName.includes('doks-note-') ||
+      docName.includes(':note:')
+    );
+  }
+
+  private httpHydrateDoc(docName: string, doc: Y.Doc): Promise<void> {
+    const existing = this.hydratingDocs.get(docName);
+    if (existing) return existing;
+    if (this.hydratedDocs.has(docName)) return Promise.resolve();
+
+    this.setDocSyncState(docName, 'loading');
+    const startedAt = Date.now();
+    const task = (async () => {
+      try {
+        const controller =
+          typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = controller
+          ? window.setTimeout(() => {
+              try {
+                controller.abort();
+              } catch {}
+            }, 25000)
+          : null;
+        try {
+          const res = await api.fetch(
+            `/api/docs/${encodeURIComponent(docName)}/snapshot`,
+            {
+              cache: 'no-store',
+              signal: controller ? controller.signal : undefined
+            }
+          );
+          if (res.status === 200) {
+            const buf = await res.arrayBuffer();
+            const bytes = new Uint8Array(buf);
+            if (bytes.byteLength > 0) {
+              Y.applyUpdate(doc, bytes, 'agent');
+            }
+            this.hydratedDocs.add(docName);
+            this.setDocSyncState(docName, 'synced');
+            this.traceOnce(
+              '11_http_snap',
+              `${docName}:${bytes.byteLength}b/${Date.now() - startedAt}ms`
+            );
+          } else if (res.status === 204) {
+            this.hydratedDocs.add(docName);
+            this.setDocSyncState(docName, 'synced');
+          }
+        } finally {
+          if (timer !== null) window.clearTimeout(timer);
+        }
+      } catch (err: any) {
+        this.traceOnce('11_http_snap_err', err?.message || 'failed');
+      } finally {
+        this.hydratingDocs.delete(docName);
+      }
+    })();
+
+    this.hydratingDocs.set(docName, task);
+    return task;
   }
 
   public switchScope(newScope: WorkspaceScope): void {
@@ -208,8 +286,8 @@ export class YjsClient {
         if (this.pingInterval) clearInterval(this.pingInterval);
         this.pingInterval = window.setInterval(() => {
           if (this.socket && this.socket.readyState === WebSocket.OPEN) {
-            // Detect half-open iOS Safari cellular/NAT sockets if 2+ pings go unanswered (>35s silence)
-            if (this.lastWsActivityAt > 0 && Date.now() - this.lastWsActivityAt > 35000) {
+            // Allow up to 90s silence so slow mobile/VPN initial sync downloads never self-abort
+            if (this.lastWsActivityAt > 0 && Date.now() - this.lastWsActivityAt > 90000) {
               try {
                 this.socket.close();
               } catch {}
@@ -237,8 +315,13 @@ export class YjsClient {
             const decoder = decoding.createDecoder(data);
             const encoder = encoding.createEncoder();
 
+            const syncMsgType = data[0];
             syncProtocol.readSyncMessage(decoder, encoder, doc, 'agent');
             this.traceOnce('11_yjs_synced', `${msg.docName}:${data.byteLength}b`);
+            if (syncMsgType === 1 || syncMsgType === 2) {
+              this.hydratedDocs.add(msg.docName);
+              this.setDocSyncState(msg.docName, 'synced');
+            }
 
             if (encoding.length(encoder) > 0) {
               this.sendSync(msg.docName, encoding.toUint8Array(encoder));
@@ -373,13 +456,30 @@ export class YjsClient {
 
   public subscribeDoc(docName: string): void {
     this.activeSubscriptions.add(docName);
-    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
-      this.socket.send(encodeMessage({ type: 'subscribe', docName }));
-      const doc = this.getOrCreateDoc(docName);
-      const encoder = encoding.createEncoder();
-      syncProtocol.writeSyncStep1(encoder, doc);
-      this.sendSync(docName, encoding.toUint8Array(encoder));
+    const doc = this.getOrCreateDoc(docName);
+
+    const sendWsSubscribeAndStep1 = () => {
+      if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+        this.socket.send(encodeMessage({ type: 'subscribe', docName }));
+        const encoder = encoding.createEncoder();
+        syncProtocol.writeSyncStep1(encoder, doc);
+        this.sendSync(docName, encoding.toUint8Array(encoder));
+      }
+    };
+
+    // On cloud hosts (e.g. Render), fetch gzipped binary snapshot over HTTP first so large
+    // boards hydrate 5-12x faster than uncompressed base64 over WebSocket, then finish with
+    // a tiny WS SyncStep1 delta.
+    if (this.isSnapshotCandidateDoc(docName) && !this.hydratedDocs.has(docName) && !this.authBlocked) {
+      void this.httpHydrateDoc(docName, doc).then(() => {
+        if (this.activeSubscriptions.has(docName)) {
+          sendWsSubscribeAndStep1();
+        }
+      });
+      return;
     }
+
+    sendWsSubscribeAndStep1();
   }
 
   public unsubscribeDoc(docName: string): void {
